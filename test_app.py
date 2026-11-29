@@ -325,10 +325,57 @@ class OTPServerTests(unittest.TestCase):
             json={"phone": "01891897065", "message": "code 123123"},
         )
 
-        for typed in ("01891897065", "+8801891897065", "8801891897065", "01891-897065"):
+        for typed in ("01891897065", "+8801891897065", "8801891897065", "008801891897065", "88001891897065", "1891897065", "01891-897065"):
             with self.subTest(typed=typed):
                 payload = client.get(f"/api/messages/{typed}").get_json()
                 self.assertEqual(payload.get("message"), "123123")
+
+    def test_indian_number_with_and_without_country_code_across_http_ping_and_ws(self):
+        client = app.test_client()
+        # Posting with +91 normalizes to canonical 10-digit Indian mobile
+        resp = client.post(
+            "/api/messages",
+            json={"phone": "+919876543210", "message": "Your VFS OTP is 445566", "message_pub": "VFS"},
+        )
+        self.assertEqual(resp.status_code, 201)
+
+        for typed in ("9876543210", "09876543210", "919876543210", "+919876543210", "00919876543210", "9109876543210"):
+            with self.subTest(typed=typed):
+                payload = client.get(f"/api/messages/{typed}?message_pub=VFS").get_json()
+                self.assertEqual(payload.get("message"), "445566")
+                direct = client.get(f"/{typed}").get_json()
+                self.assertEqual(direct.get("message"), "445566")
+
+        # Ping lookup works with or without +91
+        ping_resp = client.post("/api/ping", json={"phone": "9876543210", "slot": 0})
+        self.assertEqual(ping_resp.status_code, 200)
+        self.assertEqual(client.get("/api/ping/+919876543210").status_code, 200)
+        self.assertEqual(client.get("/api/ping/9876543210").status_code, 200)
+
+        # WebSocket subscription with +91 receives broadcast from canonical 10-digit post
+        phones, error = _parse_subscription(json.dumps({"action": "subscribe", "phones": ["+919876543210"]}))
+        self.assertIsNone(error)
+        self.assertEqual(phones, {"9876543210"})
+        ws = FakeSocket()
+        register_client(ws, 1, phones)
+        _broadcast_otp({"phone": "9876543210", "otp": "445566", "last_updated": "2026-01-01T00:00:00.000+06:00"})
+        self.assertEqual(len(ws.sent), 1)
+        self.assertEqual(ws.sent[0]["otp"], "445566")
+
+    def test_lookup_without_country_code_matches_row_stored_with_country_code(self):
+        client = app.test_client()
+        # Non-BD/IN SIM stored with country code (e.g. Italy +39, UK +44)
+        client.post(
+            "/api/messages",
+            json={"phone": "+393401234567", "message": "VFS OTP 776655", "message_pub": "VFS"},
+        )
+        client.post(
+            "/api/messages",
+            json={"phone": "+447700900123", "message": "VFS OTP 887766", "message_pub": "VFS"},
+        )
+
+        self.assertEqual(client.get("/api/messages/3401234567?message_pub=VFS").get_json().get("message"), "776655")
+        self.assertEqual(client.get("/api/messages/07700900123?message_pub=VFS").get_json().get("message"), "887766")
 
     def test_lookup_needs_no_message_pub(self):
         client = app.test_client()

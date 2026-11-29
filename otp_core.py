@@ -57,11 +57,23 @@ def normalize_bd_phone(value):
     digits = "".join(c for c in s if c.isdigit())
     if not digits:
         return ""
+    if digits.startswith("00") and len(digits) > 8:
+        digits = digits[2:]
     d = digits
-    if len(d) >= 12 and d.startswith("880") and len(d) > 3 and d[3] == "1":
+    # Bangladesh: +8801XXXXXXXXX / 8801XXXXXXXXX / 88001XXXXXXXXX / 1XXXXXXXXX -> 01XXXXXXXXX
+    if len(d) == 14 and d.startswith("88001"):
         d = d[3:]
-    if len(d) == 10 and d[0] == "1":
+    elif len(d) >= 12 and d.startswith("880") and len(d) > 3 and d[3] == "1":
+        d = "0" + d[3:]
+    elif len(d) == 10 and d[0] == "1":
         d = "0" + d
+    # India: +91[6-9]XXXXXXXXX / 91[6-9]XXXXXXXXX / 910[6-9]XXXXXXXXX / 0[6-9]XXXXXXXXX -> 10-digit [6-9]XXXXXXXXX
+    elif len(d) == 13 and d.startswith("910") and d[3] in "6789":
+        d = d[3:]
+    elif len(d) == 12 and d.startswith("91") and d[2] in "6789":
+        d = d[2:]
+    elif len(d) == 11 and d[0] == "0" and d[1] in "6789":
+        d = d[1:]
     return d
 
 

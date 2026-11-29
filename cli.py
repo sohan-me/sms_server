@@ -52,17 +52,29 @@ def to_bdt(value) -> str:
 
 
 def normalize_bd_phone(raw: str) -> str:
-    """Normalize Bangladeshi phone numbers to standard 11-digit 01XXXXXXXXX."""
+    """Normalize BD, Indian, and international phone numbers consistently with the server."""
     s = re.sub(r"[\s\-\(\)\.]", "", str(raw or "").strip())
-    if s.startswith("+880"):
-        s = s[4:]
-    elif s.startswith("880"):
-        s = s[3:]
-    if len(s) == 10 and s.startswith("1"):
-        s = "0" + s
-    if re.fullmatch(r"01[3-9]\d{8}", s):
+    if s.startswith("+"):
+        s = s[1:]
+    digits = "".join(c for c in s if c.isdigit())
+    if not digits:
         return s
-    return s
+    if digits.startswith("00") and len(digits) > 8:
+        digits = digits[2:]
+    d = digits
+    if len(d) == 14 and d.startswith("88001"):
+        return d[3:]
+    if len(d) >= 12 and d.startswith("880") and d[3] == "1":
+        return "0" + d[3:]
+    if len(d) == 10 and d.startswith("1"):
+        return "0" + d
+    if len(d) == 13 and d.startswith("910") and d[3] in "6789":
+        return d[3:]
+    if len(d) == 12 and d.startswith("91") and d[2] in "6789":
+        return d[2:]
+    if len(d) == 11 and d[0] == "0" and d[1] in "6789":
+        return d[1:]
+    return d
 
 
 class SmsServerClient:
@@ -426,7 +438,7 @@ def run_interactive(client: SmsServerClient):
                     print(f"[+] Target base URL changed to: {client.base_url}")
         else:
             # If input is a raw phone number:
-            if re.fullmatch(r"(\+?880|0)?1[3-9]\d{8}", cmd):
+            if re.fullmatch(r"(\+?880|0)?1[3-9]\d{8}|(\+?91|0)?[6-9]\d{9}|\+\d{7,15}", cmd):
                 try:
                     data, src = client.get_otp(cmd)
                     print_otp(cmd, data, src)

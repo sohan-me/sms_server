@@ -120,11 +120,23 @@ def normalize_bd_phone(value):
     digits = "".join(c for c in s if c.isdigit())
     if not digits:
         return ""
+    if digits.startswith("00") and len(digits) > 8:
+        digits = digits[2:]
     d = digits
-    if len(d) >= 12 and d.startswith("880") and len(d) > 3 and d[3] == "1":
+    # Bangladesh: +8801XXXXXXXXX / 8801XXXXXXXXX / 88001XXXXXXXXX / 1XXXXXXXXX -> 01XXXXXXXXX
+    if len(d) == 14 and d.startswith("88001"):
         d = d[3:]
-    if len(d) == 10 and d[0] == "1":
+    elif len(d) >= 12 and d.startswith("880") and len(d) > 3 and d[3] == "1":
+        d = "0" + d[3:]
+    elif len(d) == 10 and d[0] == "1":
         d = "0" + d
+    # India: +91[6-9]XXXXXXXXX / 91[6-9]XXXXXXXXX / 910[6-9]XXXXXXXXX / 0[6-9]XXXXXXXXX -> 10-digit [6-9]XXXXXXXXX
+    elif len(d) == 13 and d.startswith("910") and d[3] in "6789":
+        d = d[3:]
+    elif len(d) == 12 and d.startswith("91") and d[2] in "6789":
+        d = d[2:]
+    elif len(d) == 11 and d[0] == "0" and d[1] in "6789":
+        d = d[1:]
     return d
 
 
@@ -1043,7 +1055,7 @@ Available commands:
         }
         return;
       }
-      if (/^(\\+?880|0)?1[3-9]\\d{8}$/.test(cmd)) {
+      if (/^(\\+?880|0)?1[3-9]\\d{8}$/.test(cmd) || /^(\\+?91|0)?[6-9]\\d{9}$/.test(cmd) || /^\\+\\d{7,15}$/.test(cmd)) {
         runCommand("otp " + cmd);
         return;
       }
@@ -1112,10 +1124,13 @@ Terminal CLI:
 
 @app.route("/<phone>", methods=["GET"])
 def direct_get_otp(phone):
-    norm = normalize_bd_phone(phone)
-    if not norm or not re.fullmatch(r"01[3-9]\d{8}", norm):
+    cleaned = re.sub(r"[\s\-()]+", "", str(phone or "").strip())
+    if cleaned.startswith("+"):
+        cleaned = cleaned[1:]
+    if not cleaned or not re.fullmatch(r"\d{7,15}", cleaned):
         return jsonify({"error": "Invalid phone number format"}), 404
 
+    norm = normalize_bd_phone(phone) or cleaned
     user_agent = request.headers.get("User-Agent", "").lower()
     accept = request.headers.get("Accept", "")
 
@@ -1341,11 +1356,12 @@ def api_list_pings():
 
 @app.route("/api/ping/<phone>", methods=["GET"], strict_slashes=False)
 def api_get_ping(phone):
-    norm = normalize_bd_phone(phone)
-    raw_key = str(phone or "").strip()
-    row = DevicePing.query.filter(
-        or_(DevicePing.phone == norm, DevicePing.phone == raw_key)
-    ).first()
+    variants = phone_lookup_variants(phone, request.args.get("dial")) or [str(phone or "").strip()]
+    row = (
+        DevicePing.query.filter(DevicePing.phone.in_(variants))
+        .order_by(DevicePing.updated_at.desc(), DevicePing.id.desc())
+        .first()
+    )
     if not row:
         return jsonify({"error": "Ping record not found"}), 404
     return jsonify({"ping": row.to_dict()}), 200
@@ -1490,8 +1506,8 @@ def phone_lookup_variants(value, dial_code=None):
 
     The relay posts whatever canonical form the handset produced — BD `01…`,
     Indian `98…`, or `<countrycode><number>` — while the console and CLI give us
-    an international number. Matching all the forms means an operator never has
-    to remember which one the relay used.
+    either a national or an international number. Matching both directions means
+    an operator or bot succeeds whether the country code was included or omitted.
     """
     raw = str(value or "").strip()
     digits = "".join(ch for ch in raw if ch.isdigit())
@@ -1504,10 +1520,12 @@ def phone_lookup_variants(value, dial_code=None):
 
     add(raw)
     add(digits)
-    add(normalize_bd_phone(raw))
+    norm = normalize_bd_phone(raw)
+    add(norm)
 
-    if digits.startswith("00"):
-        add(digits[2:])
+    if digits.startswith("00") and len(digits) > 8:
+        digits = digits[2:]
+        add(digits)
 
     explicit = str(dial_code or "").lstrip("+").strip()
     if explicit:
@@ -1515,6 +1533,7 @@ def phone_lookup_variants(value, dial_code=None):
     else:
         codes = sorted(PHONE_DIAL_CODES, key=len, reverse=True)
 
+    stripped_code = False
     for code in codes:
         if not code or not digits.startswith(code):
             continue
@@ -1522,14 +1541,30 @@ def phone_lookup_variants(value, dial_code=None):
         if not 6 <= len(rest) <= 12:
             continue
         add(rest)           # national form, as an Indian SIM reports it
-        add("0" + rest)     # national form, as a BD SIM reports it
+        if rest.startswith("0"):
+            add(rest[1:])
+        else:
+            add("0" + rest) # national form, as a BD SIM reports it
         add(code + rest)    # E.164 without the plus
+        stripped_code = True
         break               # the longest applicable prefix wins
 
     if len(digits) == 11 and digits.startswith("0"):
         add(digits[1:])
     if len(digits) == 10:
         add("0" + digits)
+
+    # When the caller passed a national number (without country code), also
+    # match rows stored with the country dial prefix (e.g. 393401234567 or
+    # 919876543210 when querying 3401234567 or 9876543210).
+    if 6 <= len(digits) <= 11 and (not stripped_code or (explicit and not digits.startswith(explicit))):
+        base_no_zero = digits[1:] if digits.startswith("0") else digits
+        for code in codes:
+            if not code:
+                continue
+            add(code + base_no_zero)
+            if digits.startswith("0"):
+                add(code + digits)
 
     return out
 
@@ -1542,12 +1577,15 @@ def api_get_messages(phone):
     db.session.commit()
 
     variants = phone_lookup_variants(phone, request.args.get("dial")) or [str(phone or "")]
-    row = (
+    matches = (
         OTPMessage.query.filter(OTPMessage.phone.in_(variants))
         .filter(OTPMessage.updated_at >= expiry_threshold)
-        .order_by(OTPMessage.id.desc())
-        .first()
+        .order_by(OTPMessage.updated_at.desc(), OTPMessage.id.desc())
+        .all()
     )
+    norm = normalize_bd_phone(phone)
+    exact_keys = {str(phone or "").strip(), norm} - {""}
+    row = next((m for m in matches if m.phone in exact_keys), matches[0] if matches else None)
 
     if row is None:
         return jsonify({}), 200
