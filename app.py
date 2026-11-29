@@ -267,6 +267,17 @@ def ensure_schema_columns():
                 conn.execute(
                     text("UPDATE otp_message SET revision = id WHERE revision IS NULL")
                 )
+            if "used" not in cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE otp_message "
+                        "ADD COLUMN used BOOLEAN NOT NULL DEFAULT FALSE"
+                    )
+                )
+            if "used_at" not in cols:
+                conn.execute(
+                    text("ALTER TABLE otp_message ADD COLUMN used_at DATETIME")
+                )
 
     # The counter must never lag behind the rows it counts, and every
     # worker boots concurrently, so both statements are idempotent.
@@ -1012,6 +1023,7 @@ Available commands:
             out += "Publisher:    " + (data.message_pub || "IVAC") + "\\n";
             out += "Last Updated: " + (data.last_updated || "N/A") + " BDT\\n";
             out += "Revision:     " + (data.revision || 0) + "\\n";
+            out += "Used:         " + (data.used ? "true (already consumed)" : "false (latest/fresh)") + "\\n";
             out += "─".repeat(50);
             log(out, "#a3e635");
           }
@@ -1029,16 +1041,17 @@ Available commands:
             log("No recent messages in retention window.", "#f59e0b");
             return;
           }
-          let out = "═".repeat(70) + "\\n";
-          out += "PHONE        | PUB  | REVISION | LAST UPDATED (BDT)\\n";
-          out += "─".repeat(70) + "\\n";
+          let out = "═".repeat(78) + "\\n";
+          out += "PHONE        | PUB  | USED  | REVISION | LAST UPDATED (BDT)\\n";
+          out += "─".repeat(78) + "\\n";
           msgs.forEach(m => {
             out += (m.phone || "").padEnd(12) + " | " +
                    (m.message_pub || "").padEnd(4) + " | " +
+                   (m.used ? "YES  " : "NO   ") + " | " +
                    String(m.revision || 0).padEnd(8) + " | " +
                    ((m.last_updated || "").substring(0, 19).replace("T", " ")) + "\\n";
           });
-          out += "═".repeat(70);
+          out += "═".repeat(78);
           log(out, "#e2e8f0");
         } catch (err) {
           log("Error fetching messages: " + err.message, "#ff6b7a");
@@ -1417,13 +1430,15 @@ def api_add_message():
         text(
             """
             INSERT INTO otp_message
-                (phone, otp_message, message_pub, created_at, updated_at, revision)
-            VALUES (:phone, :message, :pub, :now, :now, :revision)
+                (phone, otp_message, message_pub, created_at, updated_at, revision, used, used_at)
+            VALUES (:phone, :message, :pub, :now, :now, :revision, :used, :used_at)
             ON CONFLICT (phone) DO UPDATE SET
                 otp_message = excluded.otp_message,
                 message_pub = excluded.message_pub,
                 updated_at = excluded.updated_at,
-                revision = excluded.revision
+                revision = excluded.revision,
+                used = excluded.used,
+                used_at = excluded.used_at
             """
         ),
         {
@@ -1432,6 +1447,8 @@ def api_add_message():
             "pub": message_pub,
             "now": now,
             "revision": revision,
+            "used": False,
+            "used_at": None,
         },
     )
     db.session.commit()
@@ -1452,6 +1469,15 @@ def api_add_message():
     return jsonify({"success": True, "message": "Message saved successfully"}), 201
 
 
+def _prune_expired_otps():
+    """Delete OTP rows past the retention window and return its UTC cutoff."""
+    retention = _otp_retention_minutes()
+    expiry_threshold = datetime.utcnow() - timedelta(minutes=retention)
+    OTPMessage.query.filter(OTPMessage.updated_at < expiry_threshold).delete()
+    db.session.commit()
+    return expiry_threshold
+
+
 @app.route("/api/messages", methods=["GET"])
 @app.route("/api/messages/", methods=["GET"])
 def api_list_messages():
@@ -1459,14 +1485,11 @@ def api_list_messages():
     the SMS (the forwarder keys a row by the SIM that got it, which can differ
     from the phone the bot was told to poll). Used to fan out the wait.
 
-    Returns {messages: [{phone, revision, last_updated, message_pub}]}. Optional
+    Returns {messages: [{phone, revision, last_updated, message_pub, used}]}. Optional
     ?message_pub=VFS|IVAC filters by publisher. Rows past the retention window
     are pruned first (same as the per-phone GET).
     """
-    retention = _otp_retention_minutes()
-    expiry_threshold = datetime.utcnow() - timedelta(minutes=retention)
-    OTPMessage.query.filter(OTPMessage.updated_at < expiry_threshold).delete()
-    db.session.commit()
+    expiry_threshold = _prune_expired_otps()
 
     q = OTPMessage.query.filter(OTPMessage.updated_at >= expiry_threshold)
     wanted_pub = (
@@ -1486,6 +1509,7 @@ def api_list_messages():
                 "message_pub": str(row.message_pub or "").upper(),
                 "revision": int(row.revision or 0),
                 "last_updated": _format_bdt(row.updated_at),
+                "used": bool(getattr(row, "used", False)),
             }
             for row in rows
         ],
@@ -1569,23 +1593,22 @@ def phone_lookup_variants(value, dial_code=None):
     return out
 
 
-@app.route("/api/messages/<phone>", methods=["GET"], strict_slashes=False)
-def api_get_messages(phone):
-    retention = _otp_retention_minutes()
-    expiry_threshold = datetime.utcnow() - timedelta(minutes=retention)
-    OTPMessage.query.filter(OTPMessage.updated_at < expiry_threshold).delete()
-    db.session.commit()
-
-    variants = phone_lookup_variants(phone, request.args.get("dial")) or [str(phone or "")]
-    matches = (
-        OTPMessage.query.filter(OTPMessage.phone.in_(variants))
-        .filter(OTPMessage.updated_at >= expiry_threshold)
-        .order_by(OTPMessage.updated_at.desc(), OTPMessage.id.desc())
-        .all()
-    )
+def _find_otp_row(phone, dial=None, *, expiry_threshold=None):
+    """Find the most relevant active OTPMessage matching any lookup form of phone."""
+    variants = phone_lookup_variants(phone, dial) or [str(phone or "")]
+    q = OTPMessage.query.filter(OTPMessage.phone.in_(variants))
+    if expiry_threshold is not None:
+        q = q.filter(OTPMessage.updated_at >= expiry_threshold)
+    matches = q.order_by(OTPMessage.updated_at.desc(), OTPMessage.id.desc()).all()
     norm = normalize_bd_phone(phone)
     exact_keys = {str(phone or "").strip(), norm} - {""}
-    row = next((m for m in matches if m.phone in exact_keys), matches[0] if matches else None)
+    return next((m for m in matches if m.phone in exact_keys), matches[0] if matches else None)
+
+
+@app.route("/api/messages/<phone>", methods=["GET"], strict_slashes=False)
+def api_get_messages(phone):
+    expiry_threshold = _prune_expired_otps()
+    row = _find_otp_row(phone, request.args.get("dial"), expiry_threshold=expiry_threshold)
 
     if row is None:
         return jsonify({}), 200
@@ -1629,6 +1652,89 @@ def api_get_messages(phone):
             # Monotonic arrival counter. Callers should pass this back as
             # ?revision= on their next poll to avoid re-reading a used OTP.
             "revision": int(row.revision or 0),
+            "used": bool(getattr(row, "used", False)),
+        }
+    ), 200
+
+
+@app.route("/api/messages/<phone>/used", methods=["POST"], strict_slashes=False)
+@app.route("/api/messages/<phone>/mark-used", methods=["POST"], strict_slashes=False)
+def api_mark_message_used(phone):
+    """Mark the active OTP row for `phone` as used without overwriting last_updated or revision."""
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        data = {}
+
+    expiry_threshold = _prune_expired_otps()
+    dial = data.get("dial") or request.args.get("dial")
+    row = _find_otp_row(phone, dial, expiry_threshold=expiry_threshold)
+    if row is None:
+        return jsonify({"success": True, "updated": False, "used": False}), 200
+
+    wanted_pub = (
+        data.get("pub")
+        or data.get("message_pub")
+        or data.get("messagePub")
+        or request.args.get("pub")
+        or request.args.get("message_pub")
+        or ""
+    ).strip().upper()
+    stored_pub = (row.message_pub or "").strip().upper()
+    if wanted_pub in ("VFS", "IVAC") and stored_pub != wanted_pub:
+        return jsonify(
+            {
+                "success": True,
+                "updated": False,
+                "used": bool(getattr(row, "used", False)),
+                "reason": "publisher_mismatch",
+            }
+        ), 200
+
+    # Guard against marking a brand-new SMS that arrived right before this POST.
+    raw_rev = data.get("revision")
+    if raw_rev is not None and str(raw_rev).strip() != "":
+        try:
+            expected_rev = int(raw_rev)
+        except (TypeError, ValueError):
+            expected_rev = None
+        if expected_rev is not None and int(row.revision or 0) != expected_rev:
+            return jsonify(
+                {
+                    "success": True,
+                    "updated": False,
+                    "used": bool(getattr(row, "used", False)),
+                    "revision": int(row.revision or 0),
+                    "reason": "revision_mismatch",
+                }
+            ), 200
+
+    expected_msg = str(data.get("message") or data.get("otp") or "").strip()
+    if expected_msg:
+        current_digits = _extract_otp_for_pub(row.otp_message, stored_pub)
+        if current_digits != expected_msg:
+            return jsonify(
+                {
+                    "success": True,
+                    "updated": False,
+                    "used": bool(getattr(row, "used", False)),
+                    "revision": int(row.revision or 0),
+                    "reason": "message_mismatch",
+                }
+            ), 200
+
+    row.used = True
+    if row.used_at is None:
+        row.used_at = datetime.utcnow()
+    db.session.commit()
+
+    return jsonify(
+        {
+            "success": True,
+            "updated": True,
+            "used": True,
+            "phone": str(row.phone or ""),
+            "revision": int(row.revision or 0),
+            "last_updated": _format_bdt(row.updated_at),
         }
     ), 200
 

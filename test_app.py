@@ -243,10 +243,11 @@ class OTPServerTests(unittest.TestCase):
         # One row per number: the body is a single object, not a list.
         self.assertIsInstance(payload, dict)
         self.assertEqual(
-            sorted(payload), ["last_updated", "message", "message_pub", "revision"]
+            sorted(payload), ["last_updated", "message", "message_pub", "revision", "used"]
         )
         self.assertEqual(payload["message"], "111111")
         self.assertIn(payload["message_pub"], ("VFS", "IVAC"))
+        self.assertIs(payload["used"], False)
         self.assertTrue(payload["last_updated"].endswith("+06:00"))
 
     def test_ingesting_a_newer_otp_overwrites_the_number_s_row(self):
@@ -936,6 +937,82 @@ class RedisIsOptionalTests(unittest.TestCase):
         self.assertEqual(len(client_ws.sent), 2)
         self.assertEqual(client_ws.sent[1]["otp"], "222222")
 
+
+class OTPUsedFlagTests(unittest.TestCase):
+    def setUp(self):
+        app.config["TESTING"] = True
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+
+    def tearDown(self):
+        with app.app_context():
+            db.session.remove()
+            db.drop_all()
+
+    def test_new_otp_starts_unused_and_mark_used_preserves_timestamp_and_revision(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={"phone": "01891897065", "message": "OTP 442128", "message_pub": "VFS"},
+        )
+        before = client.get("/api/messages/01891897065?message_pub=VFS").get_json()
+        self.assertIs(before["used"], False)
+
+        # /api/messages list also exposes `used`
+        listing = client.get("/api/messages?message_pub=VFS").get_json()["messages"]
+        row_meta = next(m for m in listing if m["phone"] == "01891897065")
+        self.assertIs(row_meta["used"], False)
+
+        # Marking used flips `used` to True without altering last_updated or revision.
+        mark_resp = client.post(
+            "/api/messages/01891897065/used",
+            json={"revision": before["revision"], "message": "442128"},
+        )
+        self.assertEqual(mark_resp.status_code, 200)
+        mark_data = mark_resp.get_json()
+        self.assertTrue(mark_data["updated"])
+        self.assertIs(mark_data["used"], True)
+
+        after = client.get("/api/messages/01891897065?message_pub=VFS").get_json()
+        self.assertIs(after["used"], True)
+        self.assertEqual(after["revision"], before["revision"])
+        self.assertEqual(after["last_updated"], before["last_updated"])
+
+        # Subsequent arrival resets `used` back to False.
+        client.post(
+            "/api/messages",
+            json={"phone": "01891897065", "message": "OTP 918273", "message_pub": "VFS"},
+        )
+        fresh = client.get("/api/messages/01891897065?message_pub=VFS").get_json()
+        self.assertEqual(fresh["message"], "918273")
+        self.assertIs(fresh["used"], False)
+        self.assertGreater(fresh["revision"], before["revision"])
+
+    def test_mark_used_with_stale_revision_does_not_burn_newer_otp(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={"phone": "01891897066", "message": "OTP 111222", "message_pub": "VFS"},
+        )
+        first = client.get("/api/messages/01891897066?message_pub=VFS").get_json()
+
+        client.post(
+            "/api/messages",
+            json={"phone": "01891897066", "message": "OTP 333444", "message_pub": "VFS"},
+        )
+
+        # Caller trying to mark the older revision must NOT mark the newer OTP used.
+        stale_mark = client.post(
+            "/api/messages/8801891897066/used",
+            json={"revision": first["revision"], "message": "111222"},
+        ).get_json()
+        self.assertFalse(stale_mark["updated"])
+        self.assertEqual(stale_mark["reason"], "revision_mismatch")
+
+        current = client.get("/api/messages/01891897066?message_pub=VFS").get_json()
+        self.assertEqual(current["message"], "333444")
+        self.assertIs(current["used"], False)
 
 
 def tearDownModule():

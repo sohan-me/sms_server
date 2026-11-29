@@ -167,6 +167,7 @@ class SmsServerClient:
                 "message_pub": row.get("message_pub", "IVAC"),
                 "last_updated": row.get("updated_at"),
                 "revision": row.get("revision", 0),
+                "used": bool(row.get("used", False)),
             }
         finally:
             conn.close()
@@ -253,6 +254,7 @@ def print_otp(phone: str, data: dict, source="api"):
     print(f"  Publisher    : {data.get('message_pub', 'IVAC')}")
     print(f"  Last Updated : {data.get('last_updated', 'N/A')} BDT")
     print(f"  Revision     : {data.get('revision', 0)}")
+    print(f"  Used         : {'true (consumed)' if data.get('used') else 'false (fresh)'}")
     print(f"{'─' * 52}\n")
 
 
@@ -261,19 +263,20 @@ def print_messages(messages, source="api"):
         print("\n[!] No recent messages found.\n")
         return
 
-    print(f"\n{'═' * 65}")
+    print(f"\n{'═' * 74}")
     print(f" RECENT MESSAGES IN RETENTION WINDOW")
-    print(f"{'═' * 65}")
-    print(f"{'PHONE':<13} | {'PUB':<6} | {'REVISION':<8} | {'LAST UPDATED (BDT)'}")
-    print(f"{'─' * 65}")
+    print(f"{'═' * 74}")
+    print(f"{'PHONE':<13} | {'PUB':<6} | {'USED':<5} | {'REVISION':<8} | {'LAST UPDATED (BDT)'}")
+    print(f"{'─' * 74}")
     for m in messages:
         print(
             f"{str(m.get('phone') or ''):<13} | "
             f"{str(m.get('message_pub') or 'IVAC'):<6} | "
+            f"{'YES' if m.get('used') else 'NO':<5} | "
             f"{str(m.get('revision') or 0):<8} | "
             f"{to_bdt(m.get('last_updated') or m.get('updated_at'))}"
         )
-    print(f"{'═' * 65}")
+    print(f"{'═' * 74}")
     print(f"Total: {len(messages)}\n")
 
 

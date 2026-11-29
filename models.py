@@ -100,6 +100,8 @@ class OTPMessage(db.Model):
     # A new OTP reuses the row, so the id never moves. The delivery
     # poller follows this counter to see every arrival.
     revision = db.Column(db.BigInteger, nullable=False, default=0)
+    used = db.Column(db.Boolean, nullable=False, default=False)
+    used_at = db.Column(db.DateTime, nullable=True)
 
 
 class OTPRevision(db.Model):
