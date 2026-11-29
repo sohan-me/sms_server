@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import secrets
 
 from flask_sqlalchemy import SQLAlchemy
@@ -8,6 +8,19 @@ db = SQLAlchemy()
 
 # OTP inbox is IVAC-only; column kept for DB compatibility.
 DEFAULT_MESSAGE_PUB = "IVAC"
+
+# The relay network lives in Bangladesh: every timestamp the server hands out is
+# rendered in Asia/Dhaka, never in the UTC the columns are stored in.
+BD_TZ = timezone(timedelta(hours=6), "Asia/Dhaka")
+
+
+def format_bdt(value):
+    """Render a naive-UTC column value as an explicit Dhaka (UTC+6) ISO string."""
+    if not value:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(BD_TZ).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+06:00"
 
 
 def generate_ws_token():
@@ -120,7 +133,7 @@ class DevicePing(db.Model):
             "interval_minutes": self.interval_minutes,
             "status": self.status,
             "message": self.message,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": format_bdt(self.created_at),
+            "updated_at": format_bdt(self.updated_at),
         }
 

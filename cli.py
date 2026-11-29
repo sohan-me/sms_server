@@ -13,6 +13,7 @@ import re
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from urllib import error, parse, request
 
 DEFAULT_BASE_URL = os.environ.get("SMS_SERVER_URL") or "http://127.0.0.1:5000"
@@ -24,6 +25,30 @@ _CANDIDATE_DBS = [
     os.path.join(os.getcwd(), "device_auth.db"),
 ]
 DEFAULT_DB_PATH = next((p for p in _CANDIDATE_DBS if os.path.exists(p)), _CANDIDATE_DBS[0])
+
+
+BD_TZ = timezone(timedelta(hours=6), "Asia/Dhaka")
+
+
+def to_bdt(value) -> str:
+    """Render a stored timestamp in Dhaka time.
+
+    Rows read straight out of SQLite are naive UTC strings; the HTTP API already
+    returns explicit `+06:00` strings. Both land on the same wall clock here.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ""
+        try:
+            value = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+    if getattr(value, "tzinfo", None) is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(BD_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def normalize_bd_phone(raw: str) -> str:
@@ -192,7 +217,7 @@ def print_pings(pings, source="api"):
         slot_str = f"SIM {int(slot_val) + 1}" if slot_val is not None else "SIM ?"
         status_str = str(p.get("status") or "online")
         interval_str = f"{p.get('interval_minutes') or 15}m"
-        updated = str(p.get("updated_at") or "")[:19]
+        updated = to_bdt(p.get("updated_at"))
         msg = str(p.get("message") or "")
         print(
             f"{str(p.get('phone') or ''):<13} | {slot_str:<7} | {status_str:<7} | {interval_str:<8} | {updated:<19} | {msg}"
@@ -234,7 +259,7 @@ def print_messages(messages, source="api"):
             f"{str(m.get('phone') or ''):<13} | "
             f"{str(m.get('message_pub') or 'IVAC'):<6} | "
             f"{str(m.get('revision') or 0):<8} | "
-            f"{str(m.get('last_updated') or m.get('updated_at') or '')}"
+            f"{to_bdt(m.get('last_updated') or m.get('updated_at'))}"
         )
     print(f"{'═' * 65}")
     print(f"Total: {len(messages)}\n")

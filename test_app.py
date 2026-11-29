@@ -305,6 +305,53 @@ class OTPServerTests(unittest.TestCase):
         self.assertGreater(second["revision"], rev1)
         self.assertEqual(second["message"], "222222")
 
+    def test_lookup_accepts_a_country_code_for_an_indian_number(self):
+        client = app.test_client()
+        # The relay stores the national form an Indian SIM reports.
+        client.post(
+            "/api/messages",
+            json={"phone": "9812345678", "message": "code 778899"},
+        )
+
+        for typed in ("+919812345678", "91 98123 45678", "09812345678", "9812345678"):
+            with self.subTest(typed=typed):
+                payload = client.get(f"/api/messages/{typed}").get_json()
+                self.assertEqual(payload.get("message"), "778899")
+
+    def test_lookup_accepts_a_bd_number_in_any_form(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={"phone": "01891897065", "message": "code 123123"},
+        )
+
+        for typed in ("01891897065", "+8801891897065", "8801891897065", "01891-897065"):
+            with self.subTest(typed=typed):
+                payload = client.get(f"/api/messages/{typed}").get_json()
+                self.assertEqual(payload.get("message"), "123123")
+
+    def test_lookup_needs_no_message_pub(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={"phone": "01712345695", "message": "code 654321", "message_pub": "IVAC"},
+        )
+
+        payload = client.get("/api/messages/01712345695").get_json()
+        self.assertEqual(payload.get("message"), "654321")
+        self.assertEqual(payload.get("message_pub"), "IVAC")
+
+    def test_console_otp_picker_offers_countries_and_never_asks_for_pub(self):
+        page = app.test_client().get("/").get_data(as_text=True)
+
+        self.assertIn('id="otpCountry"', page)
+        self.assertIn("Bangladesh (+880)", page)
+        self.assertIn("India (+91)", page)
+        # The old single-format prompt is gone, and the console no longer sends a
+        # publisher filter with the lookup.
+        self.assertNotIn("Enter BD Phone Number", page)
+        self.assertNotIn("?pub=", page)
+
     def test_revision_query_hides_an_already_seen_otp(self):
         client = app.test_client()
         client.post(
@@ -574,6 +621,30 @@ class OTPServerTests(unittest.TestCase):
             get_resp = client.get("/api/ping/01712345678")
             self.assertEqual(get_resp.status_code, 200)
             self.assertEqual(get_resp.get_json()["ping"]["phone"], "01712345678")
+
+    def test_ping_timestamps_are_reported_in_dhaka_time(self):
+        with app.test_client() as client:
+            client.post("/api/ping", json={"phone": "01712345699", "slot": 1})
+
+            payload = client.get("/api/ping/01712345699").get_json()["ping"]
+            for field in ("created_at", "updated_at"):
+                stamp = payload[field]
+                self.assertTrue(
+                    stamp.endswith("+06:00"), f"{field} is not Dhaka time: {stamp}"
+                )
+                parsed = datetime.fromisoformat(stamp)
+                self.assertEqual(parsed.utcoffset(), timedelta(hours=6))
+
+            # The wall clock is Dhaka's, not the UTC the column stores.
+            utc_now = datetime.now(timezone.utc).replace(tzinfo=None)
+            shown = datetime.fromisoformat(payload["updated_at"]).replace(tzinfo=None)
+            self.assertLess(abs((shown - (utc_now + timedelta(hours=6))).total_seconds()), 120)
+
+    def test_health_publishes_the_server_timezone(self):
+        payload = app.test_client().get("/api/health").get_json()
+        self.assertEqual(payload.get("timezone"), "Asia/Dhaka")
+        self.assertEqual(payload.get("utc_offset"), "+06:00")
+        self.assertTrue(str(payload.get("server_time", "")).endswith("+06:00"))
 
     def test_ping_via_api_messages_does_not_corrupt_otp_message(self):
         with app.test_client() as client:

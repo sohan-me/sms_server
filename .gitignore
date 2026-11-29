@@ -21,3 +21,7 @@ dist/
 
 # Flask instance folder (local SQLite test DBs, secrets)
 instance/
+
+# SQLite sidecars
+*.db-wal
+*.db-shm

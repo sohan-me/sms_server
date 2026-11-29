@@ -663,6 +663,8 @@ CLI_CONSOLE_HTML = """<!DOCTYPE html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SMS Server // CLI Console</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
   <style>
     * { box-sizing: border-box; }
     body {
@@ -744,6 +746,29 @@ CLI_CONSOLE_HTML = """<!DOCTYPE html>
       outline: none;
     }
     .b-dim { color: #64748b; }
+
+    /* Country-aware OTP picker */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 2, 0.72);
+      display: none; align-items: center; justify-content: center; z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      width: 360px; max-width: calc(100vw - 32px);
+      background: #0b120b; border: 1px solid #2d5a2d; border-radius: 4px;
+      padding: 16px; color: #e2e8f0; box-shadow: 0 18px 50px rgba(0, 0, 0, .55);
+    }
+    .modal-card h3 { margin: 0 0 12px; font-size: 13px; color: #79f244; letter-spacing: .05em; }
+    .modal-row { display: flex; gap: 8px; margin-bottom: 10px; }
+    .modal-card select, .modal-card input {
+      background: #060b06; color: #e2e8f0; border: 1px solid #2d5a2d;
+      border-radius: 3px; padding: 7px 8px; font-family: inherit; font-size: 13px; outline: none;
+    }
+    .modal-card select { width: 168px; }
+    .modal-card input { flex: 1; min-width: 0; }
+    .modal-card select:focus, .modal-card input:focus { border-color: #39ff14; }
+    .modal-hint { font-size: 11px; color: #64748b; margin-bottom: 12px; line-height: 1.45; }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
   </style>
 </head>
 <body>
@@ -762,7 +787,7 @@ CLI_CONSOLE_HTML = """<!DOCTYPE html>
     <div class="term-body" id="screen">Ready. Type a command below or click an action button above.
 Available commands:
   • pings               : View SIM relay heartbeat ping messages
-  • otp &lt;phone&gt;         : Retrieve active OTP for phone number
+  • otp &lt;phone&gt;         : Retrieve active OTP (any country; needs no publisher)
   • messages            : List recent OTP messages
   • health              : Show server diagnostics & fanout path
   • clear               : Clear output screen
@@ -770,14 +795,41 @@ Available commands:
 </div>
     <div class="term-input-row">
       <span class="term-prompt">sms-cli&gt;</span>
-      <input type="text" id="cmdInput" class="term-input" placeholder="Type command (e.g. 'pings' or 'otp 017XXXXXXXX') and press Enter" autofocus autocomplete="off" />
+      <input type="text" id="cmdInput" class="term-input" placeholder="Type command (e.g. 'pings' or 'otp +919876543210') and press Enter" autofocus autocomplete="off" />
       <button onclick="submitInput()">Enter</button>
     </div>
   </div>
 
+  <div class="modal-backdrop" id="otpModal">
+    <div class="modal-card">
+      <h3>RETRIEVE OTP</h3>
+      <div class="modal-row">
+        <select id="otpCountry" onchange="syncOtpHint()"></select>
+        <input type="tel" id="otpNumber" autocomplete="off" inputmode="numeric"
+               onkeydown="if(event.key==='Enter'){event.preventDefault();confirmOtp();}if(event.key==='Escape')closeOtpPicker();" />
+      </div>
+      <div class="modal-hint" id="otpHint"></div>
+      <div class="modal-actions">
+        <button onclick="closeOtpPicker()">Cancel</button>
+        <button onclick="confirmOtp()">Get OTP</button>
+      </div>
+    </div>
+  </div>
+
   <script>
+    // The console speaks Dhaka time, like the rest of the relay network.
+    const BDT_CLOCK = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Dhaka',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    });
+
     function updateClock() {
-      document.getElementById('clock').textContent = new Date().toISOString().replace('T', ' ').substring(0, 19) + ' UTC';
+      const parts = {};
+      BDT_CLOCK.formatToParts(new Date()).forEach(p => { parts[p.type] = p.value; });
+      document.getElementById('clock').textContent =
+        parts.year + '-' + parts.month + '-' + parts.day + ' ' +
+        parts.hour + ':' + parts.minute + ':' + parts.second + ' BDT (Asia/Dhaka)';
     }
     setInterval(updateClock, 1000); updateClock();
 
@@ -797,9 +849,88 @@ Available commands:
       log("Console cleared.", "#64748b");
     }
 
+    // Countries the relays actually use (plus a few common ones). The picker
+    // builds a full +<code><number> value; the server then matches the number in
+    // whichever form the relay stored it, so nothing else has to be typed.
+    const OTP_COUNTRIES = [
+      { code: "880", name: "Bangladesh (+880)", local: "017XXXXXXXX" },
+      { code: "91", name: "India (+91)", local: "9876543210" },
+      { code: "977", name: "Nepal (+977)", local: "98XXXXXXXX" },
+      { code: "94", name: "Sri Lanka (+94)", local: "7XXXXXXXX" },
+      { code: "92", name: "Pakistan (+92)", local: "3XXXXXXXXX" },
+      { code: "971", name: "UAE (+971)", local: "5XXXXXXXX" },
+      { code: "966", name: "Saudi Arabia (+966)", local: "5XXXXXXXX" },
+      { code: "60", name: "Malaysia (+60)", local: "1XXXXXXXXX" },
+      { code: "65", name: "Singapore (+65)", local: "XXXXXXXX" },
+      { code: "66", name: "Thailand (+66)", local: "8XXXXXXXX" },
+      { code: "62", name: "Indonesia (+62)", local: "8XXXXXXXXX" },
+      { code: "63", name: "Philippines (+63)", local: "9XXXXXXXXX" },
+      { code: "84", name: "Vietnam (+84)", local: "9XXXXXXXX" },
+      { code: "39", name: "Italy (+39)", local: "3XXXXXXXXX" },
+      { code: "371", name: "Latvia (+371)", local: "2XXXXXXX" },
+      { code: "359", name: "Bulgaria (+359)", local: "8XXXXXXXX" },
+      { code: "44", name: "United Kingdom (+44)", local: "7XXXXXXXXX" },
+      { code: "49", name: "Germany (+49)", local: "1XXXXXXXXXX" },
+      { code: "1", name: "USA / Canada (+1)", local: "XXXXXXXXXX" },
+    ];
+
+    let otpCountriesLoaded = false;
+
+    function openOtpPicker() {
+      const sel = document.getElementById('otpCountry');
+      if (!otpCountriesLoaded) {
+        OTP_COUNTRIES.forEach(c => {
+          const opt = document.createElement('option');
+          opt.value = c.code;
+          opt.textContent = c.name;
+          if (c.code === '880') opt.selected = true;
+          sel.appendChild(opt);
+        });
+        otpCountriesLoaded = true;
+      }
+      document.getElementById('otpNumber').value = '';
+      syncOtpHint();
+      document.getElementById('otpModal').classList.add('open');
+      setTimeout(() => document.getElementById('otpNumber').focus(), 30);
+    }
+
+    // Toolbar button entry point (name kept for the existing onclick).
     function promptOtp() {
-      const phone = prompt("Enter BD Phone Number (e.g. 017XXXXXXXX):");
-      if (phone) runCommand("otp " + phone.trim());
+      openOtpPicker();
+    }
+
+    function closeOtpPicker() {
+      document.getElementById('otpModal').classList.remove('open');
+    }
+
+    function otpCountryEntry() {
+      const code = document.getElementById('otpCountry').value;
+      return OTP_COUNTRIES.find(c => c.code === code) || OTP_COUNTRIES[0];
+    }
+
+    function syncOtpHint() {
+      const c = otpCountryEntry();
+      document.getElementById('otpNumber').placeholder = c.local;
+      document.getElementById('otpHint').textContent =
+        'Country code +' + c.code +
+        ' — a leading 0 is optional, and the number is matched whether the relay stored it with or without the country code.';
+    }
+
+    function confirmOtp() {
+      const c = otpCountryEntry();
+      const typed = (document.getElementById('otpNumber').value || '').trim();
+      if (!typed) return;
+      let digits = typed.replace(/[^0-9]/g, '');
+      // Tolerate a pasted full number: 8801…, 008801…, 01891… all collapse to one.
+      if (digits.indexOf('00' + c.code) === 0) {
+        digits = digits.slice(2 + c.code.length);
+      } else if (digits.indexOf(c.code) === 0 && digits.length > c.code.length + 6) {
+        digits = digits.slice(c.code.length);
+      }
+      digits = digits.replace(/^0+/, '');
+      if (!digits) return;
+      closeOtpPicker();
+      runCommand('otp +' + c.code + digits);
     }
 
     async function runCommand(raw) {
@@ -837,7 +968,7 @@ Available commands:
                    slotStr.padEnd(8) + " | " +
                    (p.status || "online").padEnd(6) + " | " +
                    ((p.interval_minutes || 15) + "m").padEnd(8) + " | " +
-                   (p.updated_at || "").padEnd(19) + " | " +
+                   ((p.updated_at || "").substring(0, 19).replace("T", " ")).padEnd(19) + " | " +
                    (p.message || "") + "\\n";
           });
           out += "═".repeat(88) + "\\nTotal: " + list.length + " relay(s)";
@@ -848,14 +979,16 @@ Available commands:
         return;
       }
       if (action === "otp") {
+        // Number only: the freshest row is returned whatever its publisher, so
+        // the console never asks for message_pub. An optional second token is
+        // still accepted and ignored, so old muscle memory keeps working.
         const phone = parts[1] || "";
-        const pub = parts[2] || "";
         if (!phone) {
-          log("Usage: otp <phone_number> [vfs|ivac]", "#f59e0b");
+          log("Usage: otp <phone_number>   (or click 🔑 Retrieve OTP for a country picker)", "#f59e0b");
           return;
         }
         try {
-          const qs = pub ? "?pub=" + encodeURIComponent(pub) : "";
+          const qs = "";
           const res = await fetch("/api/messages/" + encodeURIComponent(phone) + qs);
           const data = await res.json();
           if (!data || !data.message) {
@@ -891,7 +1024,7 @@ Available commands:
             out += (m.phone || "").padEnd(12) + " | " +
                    (m.message_pub || "").padEnd(4) + " | " +
                    String(m.revision || 0).padEnd(8) + " | " +
-                   (m.last_updated || "") + "\\n";
+                   ((m.last_updated || "").substring(0, 19).replace("T", " ")) + "\\n";
           });
           out += "═".repeat(70);
           log(out, "#e2e8f0");
@@ -1029,6 +1162,11 @@ def api_health():
                 "db_poller_alive": poller_alive,
                 "ws_clients": ws_clients,
                 "database": app.config["SQLALCHEMY_DATABASE_URI"].split("://", 1)[0],
+                # Every timestamp this service emits is Dhaka time, even though
+                # the columns store naive UTC. Say so, so clients stop guessing.
+                "timezone": "Asia/Dhaka",
+                "utc_offset": "+06:00",
+                "server_time": _format_bdt(),
             }
         ),
         200,
@@ -1338,6 +1476,64 @@ def api_list_messages():
     }), 200
 
 
+# Dial codes understood when a caller hands us an international number. Longest
+# prefix wins, so `+880…` and `019…` never collide and `+1…` cannot swallow a
+# two-digit code.
+PHONE_DIAL_CODES = (
+    "880", "977", "971", "966", "94", "92", "91", "84", "66", "65", "63", "62",
+    "60", "49", "44", "39", "371", "359", "1",
+)
+
+
+def phone_lookup_variants(value, dial_code=None):
+    """Every stored form a phone number could plausibly have.
+
+    The relay posts whatever canonical form the handset produced — BD `01…`,
+    Indian `98…`, or `<countrycode><number>` — while the console and CLI give us
+    an international number. Matching all the forms means an operator never has
+    to remember which one the relay used.
+    """
+    raw = str(value or "").strip()
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    out = []
+
+    def add(candidate):
+        candidate = str(candidate or "").strip()
+        if candidate and candidate not in out:
+            out.append(candidate)
+
+    add(raw)
+    add(digits)
+    add(normalize_bd_phone(raw))
+
+    if digits.startswith("00"):
+        add(digits[2:])
+
+    explicit = str(dial_code or "").lstrip("+").strip()
+    if explicit:
+        codes = [explicit] + [c for c in PHONE_DIAL_CODES if c != explicit]
+    else:
+        codes = sorted(PHONE_DIAL_CODES, key=len, reverse=True)
+
+    for code in codes:
+        if not code or not digits.startswith(code):
+            continue
+        rest = digits[len(code):]
+        if not 6 <= len(rest) <= 12:
+            continue
+        add(rest)           # national form, as an Indian SIM reports it
+        add("0" + rest)     # national form, as a BD SIM reports it
+        add(code + rest)    # E.164 without the plus
+        break               # the longest applicable prefix wins
+
+    if len(digits) == 11 and digits.startswith("0"):
+        add(digits[1:])
+    if len(digits) == 10:
+        add("0" + digits)
+
+    return out
+
+
 @app.route("/api/messages/<phone>", methods=["GET"], strict_slashes=False)
 def api_get_messages(phone):
     retention = _otp_retention_minutes()
@@ -1345,12 +1541,9 @@ def api_get_messages(phone):
     OTPMessage.query.filter(OTPMessage.updated_at < expiry_threshold).delete()
     db.session.commit()
 
-    norm = normalize_bd_phone(phone)
-    raw_key = str(phone or "").strip()
+    variants = phone_lookup_variants(phone, request.args.get("dial")) or [str(phone or "")]
     row = (
-        OTPMessage.query.filter(
-            or_(OTPMessage.phone == norm, OTPMessage.phone == raw_key),
-        )
+        OTPMessage.query.filter(OTPMessage.phone.in_(variants))
         .filter(OTPMessage.updated_at >= expiry_threshold)
         .order_by(OTPMessage.id.desc())
         .first()
