@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import tempfile
@@ -5,6 +6,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 
 _db_file = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -23,6 +25,27 @@ from app import (  # noqa: E402
     app,
 )
 from models import DevicePing, DeviceUser, OTPMessage, db  # noqa: E402
+
+
+# The base-URL console is gated by one hardcoded pair, so a test that wants the
+# page has to configure a pair and present it. The gate itself, including the
+# unconfigured case, is covered by ConsoleAuthTests.
+CONSOLE_USER = "console-user"
+CONSOLE_PASSWORD = "console-pass"
+
+
+def console_environment():
+    """Environment that enables the console, for mock.patch.dict."""
+    return {
+        "SMS_CONSOLE_USERNAME": CONSOLE_USER,
+        "SMS_CONSOLE_PASSWORD": CONSOLE_PASSWORD,
+    }
+
+
+def console_credentials(user=CONSOLE_USER, password=CONSOLE_PASSWORD):
+    """Basic-auth header naming the console account, plus a browser Accept."""
+    token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {token}", "Accept": "text/html"}
 
 
 class FakeSocket:
@@ -243,12 +266,15 @@ class OTPServerTests(unittest.TestCase):
         # One row per number: the body is a single object, not a list.
         self.assertIsInstance(payload, dict)
         self.assertEqual(
-            sorted(payload), ["last_updated", "message", "message_pub", "revision", "used"]
+            sorted(payload),
+            ["last_updated", "message", "message_pub", "receiver", "revision", "used"],
         )
         self.assertEqual(payload["message"], "111111")
         self.assertIn(payload["message_pub"], ("VFS", "IVAC"))
         self.assertIs(payload["used"], False)
         self.assertTrue(payload["last_updated"].endswith("+06:00"))
+        # Nothing named a receiver at ingest, so the row's own key stands in.
+        self.assertEqual(payload["receiver"], "01712345678")
 
     def test_ingesting_a_newer_otp_overwrites_the_number_s_row(self):
         client = app.test_client()
@@ -390,7 +416,8 @@ class OTPServerTests(unittest.TestCase):
         self.assertEqual(payload.get("message_pub"), "IVAC")
 
     def test_console_otp_picker_offers_countries_and_never_asks_for_pub(self):
-        page = app.test_client().get("/").get_data(as_text=True)
+        with mock.patch.dict(os.environ, console_environment()):
+            page = app.test_client().get("/", headers=console_credentials()).get_data(as_text=True)
 
         self.assertIn('id="otpCountry"', page)
         self.assertIn("Bangladesh (+880)", page)
@@ -734,8 +761,11 @@ class OTPServerTests(unittest.TestCase):
             self.assertEqual(ping_record.get_json()["ping"]["phone"], "01811223344")
 
     def test_root_console_renders_html_for_browsers(self):
-        with app.test_client() as client:
-            resp = client.get("/", headers={"Accept": "text/html", "User-Agent": "Mozilla/5.0 Chrome/120.0"})
+        with mock.patch.dict(os.environ, console_environment()):
+            with app.test_client() as client:
+                headers = console_credentials()
+                headers["User-Agent"] = "Mozilla/5.0 Chrome/120.0"
+                resp = client.get("/", headers=headers)
             self.assertEqual(resp.status_code, 200)
             self.assertIn("SMS SERVER // CLI CONSOLE", resp.get_data(as_text=True))
             self.assertIn("sms-cli&gt;", resp.get_data(as_text=True))
@@ -956,15 +986,23 @@ class OTPUsedFlagTests(unittest.TestCase):
             "/api/messages",
             json={"phone": "01891897065", "message": "OTP 442128", "message_pub": "VFS"},
         )
+        # A peeked read reports the code and leaves it for whoever consumes it.
+        peeked = client.get("/api/messages/01891897065?message_pub=VFS&peek=1").get_json()
+        self.assertIs(peeked["used"], False)
+        self.assertEqual(peeked["message"], "442128")
+
+        # The read that receives the code is told it was fresh...
         before = client.get("/api/messages/01891897065?message_pub=VFS").get_json()
         self.assertIs(before["used"], False)
+        self.assertEqual(before["message"], "442128")
 
-        # /api/messages list also exposes `used`
+        # ...and the same row then reports itself consumed, including in the list.
         listing = client.get("/api/messages?message_pub=VFS").get_json()["messages"]
         row_meta = next(m for m in listing if m["phone"] == "01891897065")
-        self.assertIs(row_meta["used"], False)
+        self.assertIs(row_meta["used"], True)
 
-        # Marking used flips `used` to True without altering last_updated or revision.
+        # Marking used again is idempotent: it still does not alter last_updated
+        # or revision, so a caller that consumed the read is not punished.
         mark_resp = client.post(
             "/api/messages/01891897065/used",
             json={"revision": before["revision"], "message": "442128"},
@@ -974,17 +1012,17 @@ class OTPUsedFlagTests(unittest.TestCase):
         self.assertTrue(mark_data["updated"])
         self.assertIs(mark_data["used"], True)
 
-        after = client.get("/api/messages/01891897065?message_pub=VFS").get_json()
+        after = client.get("/api/messages/01891897065?message_pub=VFS&peek=1").get_json()
         self.assertIs(after["used"], True)
         self.assertEqual(after["revision"], before["revision"])
         self.assertEqual(after["last_updated"], before["last_updated"])
 
-        # Subsequent arrival resets `used` back to False.
+        # Subsequent arrival resets used back to False.
         client.post(
             "/api/messages",
             json={"phone": "01891897065", "message": "OTP 918273", "message_pub": "VFS"},
         )
-        fresh = client.get("/api/messages/01891897065?message_pub=VFS").get_json()
+        fresh = client.get("/api/messages/01891897065?message_pub=VFS&peek=1").get_json()
         self.assertEqual(fresh["message"], "918273")
         self.assertIs(fresh["used"], False)
         self.assertGreater(fresh["revision"], before["revision"])
@@ -1013,6 +1051,282 @@ class OTPUsedFlagTests(unittest.TestCase):
         current = client.get("/api/messages/01891897066?message_pub=VFS").get_json()
         self.assertEqual(current["message"], "333444")
         self.assertIs(current["used"], False)
+
+
+class OTPReceiverTests(unittest.TestCase):
+    """receiver names the line an OTP arrived on, not the number asked for."""
+
+    def setUp(self):
+        app.config["TESTING"] = True
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+
+    def tearDown(self):
+        with app.app_context():
+            db.session.remove()
+            db.drop_all()
+
+    def test_get_names_the_line_that_received_the_sms(self):
+        client = app.test_client()
+        response = client.post(
+            "/api/messages",
+            json={
+                "phone": "01712345678",
+                "receiver": "01812345678",
+                "message": "Your VFS code is 894056",
+                "message_pub": "VFS",
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+
+        payload = client.get("/api/messages/01712345678?peek=1").get_json()
+        # The caller asked for 01712345678 and is told 01812345678 took the SMS.
+        self.assertEqual(payload["receiver"], "01812345678")
+        self.assertEqual(payload["message"], "894056")
+
+    def test_receiver_is_normalized_like_the_key(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={
+                "phone": "01712345678",
+                "receiver": "8801812345678",
+                "message": "Your VFS code is 894056",
+                "message_pub": "VFS",
+            },
+        )
+
+        payload = client.get("/api/messages/01712345678?peek=1").get_json()
+        self.assertEqual(payload["receiver"], "01812345678")
+
+    def test_receiver_defaults_to_the_ingest_key(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={"phone": "01712345678", "message": "code 894056"},
+        )
+
+        payload = client.get("/api/messages/01712345678?peek=1").get_json()
+        self.assertEqual(payload["receiver"], "01712345678")
+
+    def test_receiver_phone_alias_is_accepted_as_the_key(self):
+        client = app.test_client()
+        # The relay README documents receiver_phone for the same value as phone,
+        # so a forwarder that sends only that name must still be ingested.
+        response = client.post(
+            "/api/messages",
+            json={
+                "receiver_phone": "8801712345678",
+                "message": "Your IVAC OTP is 123456",
+                "message_pub": "IVAC",
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+
+        payload = client.get("/api/messages/01712345678?peek=1").get_json()
+        self.assertEqual(payload["message"], "123456")
+        self.assertEqual(payload["receiver"], "01712345678")
+
+    def test_list_exposes_the_receiver_for_every_row(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={
+                "phone": "01712345678",
+                "receiver": "01812345678",
+                "message": "code 894056",
+            },
+        )
+        client.post(
+            "/api/messages",
+            json={"phone": "01712345679", "message": "code 111222"},
+        )
+
+        rows = {m["phone"]: m for m in client.get("/api/messages").get_json()["messages"]}
+        self.assertEqual(rows["01712345678"]["receiver"], "01812345678")
+        self.assertEqual(rows["01712345679"]["receiver"], "01712345679")
+
+    def test_an_overwriting_otp_replaces_the_stored_receiver(self):
+        client = app.test_client()
+        client.post(
+            "/api/messages",
+            json={
+                "phone": "01712345678",
+                "receiver": "01812345678",
+                "message": "code 894056",
+            },
+        )
+        client.post(
+            "/api/messages",
+            json={"phone": "01712345678", "message": "code 111222"},
+        )
+
+        # The row is reused, so the previous line's label must not survive on it.
+        payload = client.get("/api/messages/01712345678?peek=1").get_json()
+        self.assertEqual(payload["receiver"], "01712345678")
+
+    def test_the_websocket_frame_carries_the_receiver(self):
+        ws = FakeSocket()
+        register_client(ws, 1, ["01712345678"])
+        try:
+            app.test_client().post(
+                "/api/messages",
+                json={
+                    "phone": "01712345678",
+                    "receiver": "01812345678",
+                    "message": "Your VFS code is 894056",
+                    "message_pub": "VFS",
+                },
+            )
+        finally:
+            with app.ws_clients_lock:
+                app.ws_clients.clear()
+            app._otp_broadcast_seen = {}
+
+        self.assertEqual(len(ws.sent), 1)
+        self.assertEqual(ws.sent[0]["otp"], "894056")
+        self.assertEqual(ws.sent[0]["receiver"], "01812345678")
+
+
+class OTPConsumeOnReadTests(unittest.TestCase):
+    """Serving an OTP over GET consumes it unless the caller asks to peek."""
+
+    def setUp(self):
+        app.config["TESTING"] = True
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+
+    def tearDown(self):
+        with app.app_context():
+            db.session.remove()
+            db.drop_all()
+
+    def ingest(self, client, phone="01891897065", code="894056", pub="VFS"):
+        return client.post(
+            "/api/messages",
+            json={
+                "phone": phone,
+                "message": f"Your {pub} code is {code}",
+                "message_pub": pub,
+            },
+        )
+
+    def test_the_receiving_get_reports_fresh_and_the_next_one_reports_used(self):
+        client = app.test_client()
+        self.ingest(client)
+
+        first = client.get("/api/messages/01891897065").get_json()
+        self.assertEqual(first["message"], "894056")
+        self.assertIs(first["used"], False)
+
+        second = client.get("/api/messages/01891897065").get_json()
+        self.assertEqual(second["message"], "894056")
+        self.assertIs(second["used"], True)
+
+    def test_peek_reads_without_consuming(self):
+        client = app.test_client()
+        self.ingest(client)
+
+        for _ in range(3):
+            peeked = client.get("/api/messages/01891897065?peek=1").get_json()
+            self.assertEqual(peeked["message"], "894056")
+            self.assertIs(peeked["used"], False)
+
+        # The code is still there to be spent by a real read.
+        spent = client.get("/api/messages/01891897065").get_json()
+        self.assertIs(spent["used"], False)
+        self.assertIs(client.get("/api/messages/01891897065").get_json()["used"], True)
+
+    def test_consume_zero_is_an_alias_for_peek(self):
+        client = app.test_client()
+        self.ingest(client)
+
+        peeked = client.get("/api/messages/01891897065?consume=0").get_json()
+        self.assertIs(peeked["used"], False)
+        self.assertIs(client.get("/api/messages/01891897065?peek=1").get_json()["used"], False)
+
+    def test_an_empty_response_never_consumes(self):
+        client = app.test_client()
+        self.ingest(client)
+        revision = client.get("/api/messages/01891897065?peek=1").get_json()["revision"]
+
+        # The revision cursor hides a row the caller has already seen.
+        self.assertEqual(client.get(f"/api/messages/01891897065?revision={revision}").get_json(), {})
+        # A publisher filter that does not match hides it too.
+        self.assertEqual(client.get("/api/messages/01891897065?pub=IVAC").get_json(), {})
+        # An unknown number has nothing to consume.
+        self.assertEqual(client.get("/api/messages/01700000000").get_json(), {})
+
+        still_fresh = client.get("/api/messages/01891897065?peek=1").get_json()
+        self.assertIs(still_fresh["used"], False)
+
+    def test_a_peeked_lookup_cannot_burn_another_publishers_row(self):
+        client = app.test_client()
+        self.ingest(client, code="894056", pub="VFS")
+
+        # A caller filtering for IVAC gets nothing, so it must not mark the VFS
+        # row consumed as a side effect of having asked.
+        self.assertEqual(client.get("/api/messages/01891897065?pub=IVAC").get_json(), {})
+        self.assertIs(client.get("/api/messages/01891897065?peek=1").get_json()["used"], False)
+
+    def test_the_direct_phone_route_consumes_too(self):
+        client = app.test_client()
+        self.ingest(client)
+
+        first = client.get("/01891897065?format=json").get_json()
+        self.assertEqual(first["message"], "894056")
+        self.assertIs(first["used"], False)
+        self.assertIs(client.get("/api/messages/01891897065?peek=1").get_json()["used"], True)
+
+
+class ConsoleAuthTests(unittest.TestCase):
+    """The base-URL console is gated; the data-free branches are not."""
+
+    def test_unconfigured_console_fails_closed(self):
+        with mock.patch.dict(os.environ, {"SMS_CONSOLE_USERNAME": "", "SMS_CONSOLE_PASSWORD": ""}):
+            response = app.test_client().get("/", headers={"Accept": "text/html"})
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("SMS_CONSOLE_USERNAME", response.get_data(as_text=True))
+
+    def test_missing_and_wrong_credentials_are_rejected(self):
+        with mock.patch.dict(os.environ, console_environment()):
+            client = app.test_client()
+            missing = client.get("/", headers={"Accept": "text/html"})
+            self.assertEqual(missing.status_code, 401)
+            self.assertIn("Basic realm=", missing.headers.get("WWW-Authenticate", ""))
+
+            self.assertEqual(
+                client.get("/", headers=console_credentials(password="wrong")).status_code, 401
+            )
+            self.assertEqual(
+                client.get("/", headers=console_credentials(user="root")).status_code, 401
+            )
+
+    def test_malformed_authorization_header_is_rejected(self):
+        with mock.patch.dict(os.environ, console_environment()):
+            response = app.test_client().get(
+                "/",
+                headers={"Accept": "text/html", "Authorization": "Basic not-base64!"},
+            )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_the_configured_pair_opens_the_console(self):
+        with mock.patch.dict(os.environ, console_environment()):
+            response = app.test_client().get("/", headers=console_credentials())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("SMS SERVER // CLI CONSOLE", response.get_data(as_text=True))
+
+    def test_the_data_free_branches_stay_open(self):
+        unconfigured = {"SMS_CONSOLE_USERNAME": "", "SMS_CONSOLE_PASSWORD": ""}
+        with mock.patch.dict(os.environ, unconfigured):
+            client = app.test_client()
+            self.assertEqual(client.get("/", headers={"User-Agent": "curl/8.5.0"}).status_code, 200)
+            self.assertEqual(client.get("/", headers={"Accept": "application/json"}).status_code, 200)
 
 
 def tearDownModule():

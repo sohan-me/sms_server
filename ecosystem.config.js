@@ -32,6 +32,13 @@ module.exports = {
         // Optional global token that bypasses per-user DeviceUser lookup.
         // WS_AUTH_TOKEN: "",
 
+        // Credentials for the base-URL console page. Commented out on purpose: a
+        // value set here overrides the one in .env, so a placeholder committed to
+        // git would silently become the real password. Uncomment and fill in, or
+        // leave both out and keep the pair in .env.
+        // SMS_CONSOLE_USERNAME: "admin",
+        // SMS_CONSOLE_PASSWORD: "",
+
         OTP_RETENTION_MINUTES: "30",
         BIND: "0.0.0.0:8002",
 

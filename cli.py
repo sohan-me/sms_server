@@ -125,12 +125,21 @@ class SmsServerClient:
         finally:
             conn.close()
 
-    def get_otp(self, phone: str, pub: str = None):
-        """Fetch latest active OTP for a phone number via HTTP API or local DB fallback."""
+    def get_otp(self, phone: str, pub: str = None, peek: bool = False):
+        """Fetch latest active OTP for a phone number via HTTP API or local DB fallback.
+
+        Serving an OTP consumes it unless `peek` is set, so a plain CLI lookup is
+        the read that takes the code — the same rule the console follows.
+        """
         norm = normalize_bd_phone(phone)
         path = f"/api/messages/{parse.quote(norm)}"
+        params = []
         if pub:
-            path += f"?pub={parse.quote(pub)}"
+            params.append(f"pub={parse.quote(pub)}")
+        if peek:
+            params.append("peek=1")
+        if params:
+            path += "?" + "&".join(params)
         try:
             res = self._http_get(path)
             return res, "api"
@@ -164,6 +173,7 @@ class SmsServerClient:
             otp = match.group(1) if match else msg
             return {
                 "message": otp,
+                "receiver": row.get("receiver") or row.get("phone"),
                 "message_pub": row.get("message_pub", "IVAC"),
                 "last_updated": row.get("updated_at"),
                 "revision": row.get("revision", 0),
@@ -239,7 +249,7 @@ def print_pings(pings, source="api"):
     print(f"Total active relays: {len(pings)}\n")
 
 
-def print_otp(phone: str, data: dict, source="api"):
+def print_otp(phone: str, data: dict, source="api", peek: bool = False):
     norm = normalize_bd_phone(phone)
     if not data or not data.get("message"):
         print(f"\n[!] No active OTP found for phone {norm} in retention window.\n")
@@ -249,12 +259,14 @@ def print_otp(phone: str, data: dict, source="api"):
     print(f"\n{'─' * 52}")
     print(f" RETRIEVED OTP {banner_src}")
     print(f"{'─' * 52}")
-    print(f"  Phone Number : {norm}")
+    print(f"  Requested    : {norm}")
+    print(f"  Receiver     : {data.get('receiver') or norm}")
     print(f"  OTP Code     : \033[1;32m{data.get('message')}\033[0m")
     print(f"  Publisher    : {data.get('message_pub', 'IVAC')}")
     print(f"  Last Updated : {data.get('last_updated', 'N/A')} BDT")
     print(f"  Revision     : {data.get('revision', 0)}")
     print(f"  Used         : {'true (consumed)' if data.get('used') else 'false (fresh)'}")
+    print(f"  Read         : {'peek (left unconsumed)' if peek else 'consumed by this read'}")
     print(f"{'─' * 52}\n")
 
 
@@ -263,20 +275,24 @@ def print_messages(messages, source="api"):
         print("\n[!] No recent messages found.\n")
         return
 
-    print(f"\n{'═' * 74}")
+    print(f"\n{'═' * 88}")
     print(f" RECENT MESSAGES IN RETENTION WINDOW")
-    print(f"{'═' * 74}")
-    print(f"{'PHONE':<13} | {'PUB':<6} | {'USED':<5} | {'REVISION':<8} | {'LAST UPDATED (BDT)'}")
-    print(f"{'─' * 74}")
+    print(f"{'═' * 88}")
+    print(f"{'RECEIVER':<13} | {'PUB':<6} | {'USED':<5} | {'REVISION':<8} | {'LAST UPDATED (BDT)'}")
+    print(f"{'─' * 88}")
     for m in messages:
+        # The line the SMS landed on, with the polled key beside it when they differ.
+        line = str(m.get("receiver") or m.get("phone") or "")
+        key = str(m.get("phone") or "")
+        label = f"{line} ({key})" if key and key != line else line
         print(
-            f"{str(m.get('phone') or ''):<13} | "
+            f"{label:<13} | "
             f"{str(m.get('message_pub') or 'IVAC'):<6} | "
             f"{'YES' if m.get('used') else 'NO':<5} | "
             f"{str(m.get('revision') or 0):<8} | "
             f"{to_bdt(m.get('last_updated') or m.get('updated_at'))}"
         )
-    print(f"{'═' * 74}")
+    print(f"{'═' * 88}")
     print(f"Total: {len(messages)}\n")
 
 
@@ -329,11 +345,14 @@ def watch_loop(client: SmsServerClient, poll_seconds: float = 2.0):
                     rev = m.get("revision")
                     if ph and seen_messages.get(ph) != rev:
                         seen_messages[ph] = rev
-                        # Fetch the OTP code
-                        otp_info, _ = client.get_otp(ph)
+                        # Fetch the OTP code. This is a passive display, so it
+                        # peeks: consuming here would spend the code a waiting bot
+                        # is about to pick up.
+                        otp_info, _ = client.get_otp(ph, peek=True)
                         otp_code = otp_info.get("message", "N/A")
+                        receiver = otp_info.get("receiver") or ph
                         print(
-                            f"[\033[1;32mOTP ARRIVED\033[0m] {ph} | Code: \033[1;32m{otp_code}\033[0m | Pub: {m.get('message_pub')} | Rev: {rev}"
+                            f"[\033[1;32mOTP ARRIVED\033[0m] {receiver} | Code: \033[1;32m{otp_code}\033[0m | Pub: {m.get('message_pub')} | Rev: {rev}"
                         )
             except Exception:
                 pass
@@ -384,7 +403,7 @@ def run_interactive(client: SmsServerClient):
             print("Goodbye.")
             break
         elif cmd in ("h", "help", "?"):
-            print("Commands: pings (1), otp <phone> (2), messages (3), watch (4), ping <phone> [slot] (5), health (6), url <new_url> (7), clear, exit (q)")
+            print("Commands: pings (1), otp <phone> [--peek] (2), messages (3), watch (4), ping <phone> [slot] (5), health (6), url <new_url> (7), clear, exit (q)")
         elif cmd in ("clear", "cls"):
             os.system("clear" if os.name != "nt" else "cls")
         elif cmd in ("1", "pings", "ping-list"):
@@ -394,14 +413,18 @@ def run_interactive(client: SmsServerClient):
             except Exception as e:
                 print(f"[!] Error fetching pings: {e}")
         elif cmd in ("2", "otp"):
-            phone = args[0] if args else input("Enter phone number: ").strip()
-            pub = args[1] if len(args) > 1 else None
+            # `--peek` reads without consuming; any other second token is still the
+            # publisher filter it has always been.
+            peek = "--peek" in args or "peek" in args
+            tokens = [a for a in args if a not in ("--peek", "peek")]
+            phone = tokens[0] if tokens else input("Enter phone number: ").strip()
+            pub = tokens[1] if len(tokens) > 1 else None
             if not phone:
                 print("[!] Phone number required.")
                 continue
             try:
-                data, src = client.get_otp(phone, pub=pub)
-                print_otp(phone, data, src)
+                data, src = client.get_otp(phone, pub=pub, peek=peek)
+                print_otp(phone, data, src, peek=peek)
             except Exception as e:
                 print(f"[!] Error retrieving OTP: {e}")
         elif cmd in ("3", "messages", "msgs"):
@@ -480,6 +503,11 @@ def main():
     otp_p = subparsers.add_parser("otp", help="Retrieve latest OTP for a phone number")
     otp_p.add_argument("phone", help="Bangladeshi mobile number (e.g. 017XXXXXXXX)")
     otp_p.add_argument("--pub", "-p", default=None, help="Filter by publisher (VFS or IVAC)")
+    otp_p.add_argument(
+        "--peek",
+        action="store_true",
+        help="Read the code without consuming it (a plain lookup consumes it)",
+    )
 
     # messages
     subparsers.add_parser("messages", help="List recent OTP messages in retention window")
@@ -517,8 +545,8 @@ def main():
             sys.exit(1)
     elif cmd == "otp":
         try:
-            data, src = client.get_otp(args.phone, pub=args.pub)
-            print_otp(args.phone, data, src)
+            data, src = client.get_otp(args.phone, pub=args.pub, peek=args.peek)
+            print_otp(args.phone, data, src, peek=args.peek)
         except Exception as e:
             print(f"[!] Error retrieving OTP: {e}", file=sys.stderr)
             sys.exit(1)

@@ -159,6 +159,7 @@ Typical OTP push fields:
 |-------|-----|
 | `phone` | Route to the correct `OtpClient` set |
 | `otp` | 6–8 digit code |
+| `receiver` | The line the SMS landed on; usually identical to `phone`, but prefer it for anything a human reads |
 | `last_updated` | Freshness + dedup key: must be within **5 minutes** (`OTP_MAX_AGE_MS`) |
 
 Delivery:
@@ -180,8 +181,17 @@ After WS `open`, `_recoverMissedOtps()` calls `fetchOtpSms(phone)` for each watc
 HTTP rules (current):
 
 - Age window: **5 minutes** (`last_updated`)
-- One object per number: `{ message, last_updated }` — the
-  latest code only, no `used` flag and no list
+- One object per number: `{ message, receiver, message_pub, last_updated,
+  revision, used }` — the latest code only, no list
+- `receiver` is the line the SMS landed on. `phone` stays the routing key, so the
+  two differ only for a country-code variant of it.
+- **A plain GET consumes the code it returns.** `used` is `false` on the read
+  that receives the code and `true` on every later read of the same row. A
+  recovery or polling read that is only checking whether an OTP has arrived must
+  send `?peek=1` (aliases `?no_consume=1`, `?consume=0`), or it spends the code
+  the accepting read was about to take. `POST /api/messages/<phone>/used` marks a
+  row used explicitly and is idempotent, so a client that already consumed
+  through a read can still report the acceptance.
 
 This is recovery / HTTP-method logic — not a second WebSocket.
 

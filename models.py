@@ -89,6 +89,13 @@ class OTPMessage(db.Model):
     # existing row instead of appending a second one.
     id = db.Column(db.Integer, primary_key=True)
     phone = db.Column(db.String(20), nullable=False, unique=True)
+    # The line that actually received the SMS, as the Android forwarder labels it
+    # (its own parameter is `receiverPhone`). `phone` is the ingest key that keeps
+    # one row per line, so the two are usually identical — but a caller may look a
+    # number up by a country-code variant, and the fan-out discovery path can hand
+    # back a line the caller never polled. Without this column a client could not
+    # name the number an OTP arrived on, only the number it happened to ask for.
+    receiver = db.Column(db.String(20), nullable=True)
     otp_message = db.Column(db.String(200), nullable=False)
     message_pub = db.Column(
         db.String(16),

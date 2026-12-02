@@ -370,8 +370,11 @@ class WebSocketEndToEndTests(unittest.TestCase):
                 self.assertEqual(response["phone"], phone)
                 self.assertEqual(response["otp"], otp)
                 self.assertEqual(
-                    sorted(response), ["last_updated", "otp", "phone"]
+                    sorted(response), ["last_updated", "otp", "phone", "receiver"]
                 )
+                # Nothing named a receiver at ingest, so the frame names the line
+                # by the key it was stored under.
+                self.assertEqual(response["receiver"], phone)
                 self.assertTrue(response["last_updated"].endswith("+06:00"))
         finally:
             for client in clients:

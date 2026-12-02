@@ -1,3 +1,5 @@
+import base64
+import hmac
 import json
 import logging
 import os
@@ -20,7 +22,7 @@ from flask import (
 )
 from flask_sock import Sock
 from sqlalchemy import event, func, inspect, or_, text
-from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from otp_broker import OTPBroker
 from otp_core import match_signatures
@@ -37,6 +39,43 @@ from models import (
 app = Flask(__name__)
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+
+
+def _load_dotenv(path):
+    """Load `KEY=VALUE` lines from `path` into os.environ.
+
+    A .env is not read by gunicorn, uvicorn or pm2, which is why the documented
+    deployment path puts every value in the pm2 `env` block
+    (ecosystem.config.js). Reading the file here as well means one .env covers a
+    local run and a box where editing the process manager is inconvenient.
+    Real environment variables always win, so the pm2 block stays authoritative
+    when both are present. Format support is deliberately minimal: comments,
+    blank lines, an optional `export ` prefix and optional surrounding quotes.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        name, separator, value = line.partition("=")
+        name = name.strip()
+        if not separator or not name:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        if name not in os.environ:
+            os.environ[name] = value
+
+
+_load_dotenv(os.path.join(BASE_DIR, ".env"))
+
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL",
     "sqlite:///" + os.path.join(BASE_DIR, "device_auth.db"),
@@ -44,6 +83,77 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "raven-default-secret")
 app.config["WS_AUTH_TOKEN"] = os.environ.get("WS_AUTH_TOKEN", "").strip() or None
+
+# The base-URL terminal console (GET /) hands out live OTPs to whoever opens it,
+# so it needs a gate. One hardcoded pair from the environment (or .env) is the
+# smallest gate that works; there is no user database because there is exactly one
+# operator. Unset credentials close the console rather than opening it.
+CONSOLE_REALM = "SMS Console"
+
+
+def _console_credential(name):
+    return os.environ.get(name, "").strip()
+
+
+def _console_auth_configured():
+    return bool(_console_credential("SMS_CONSOLE_USERNAME")) and bool(
+        _console_credential("SMS_CONSOLE_PASSWORD")
+    )
+
+
+def _password_matches(provided, expected):
+    """Constant-time compare that survives non-ASCII input.
+
+    compare_digest refuses str values containing non-ASCII characters, and a
+    password is free text, so both sides are compared as UTF-8 bytes.
+    """
+    return hmac.compare_digest(
+        str(provided).encode("utf-8"), str(expected).encode("utf-8")
+    )
+
+
+def _console_auth_failure():
+    """Return a Response when the console must not be served, or None to proceed."""
+    if not _console_auth_configured():
+        return Response(
+            "SMS console authentication is not configured on this server.\n"
+            "Set SMS_CONSOLE_USERNAME and SMS_CONSOLE_PASSWORD in the environment "
+            "(the pm2 `env` block) or in .env next to app.py, then restart the "
+            "worker.\n",
+            mimetype="text/plain",
+            status=503,
+        )
+
+    scheme, _, raw_token = request.headers.get("Authorization", "").partition(" ")
+    provided_user = ""
+    provided_password = ""
+    if scheme.lower() == "basic" and raw_token:
+        try:
+            decoded = base64.b64decode(raw_token.strip(), validate=True).decode(
+                "utf-8", "replace"
+            )
+        except (TypeError, ValueError):
+            decoded = ""
+        provided_user, _, provided_password = decoded.partition(":")
+
+    # Both halves are always compared: short-circuiting would leak which one was
+    # wrong to anyone timing the response.
+    user_ok = _password_matches(
+        provided_user, _console_credential("SMS_CONSOLE_USERNAME")
+    )
+    password_ok = _password_matches(
+        provided_password, _console_credential("SMS_CONSOLE_PASSWORD")
+    )
+    if user_ok and password_ok:
+        return None
+
+    return Response(
+        "Authentication required.\n",
+        mimetype="text/plain",
+        status=401,
+        headers={"WWW-Authenticate": f'Basic realm="{CONSOLE_REALM}", charset="UTF-8"'},
+    )
+
 
 db.init_app(app)
 sock = Sock(app)
@@ -216,6 +326,27 @@ def _format_bdt(dt=None):
     return now.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "+06:00"
 
 
+def _add_missing_column(conn, cols, name, ddl, backfill=None):
+    """Add one column unless it is already there, then run its backfill.
+
+    gunicorn runs several workers and each of them imports this module, so every
+    worker runs this migration at the same moment (preload_app is off on purpose).
+    A duplicate-column error therefore means another worker won the race, not that
+    this one failed — anything else, a lock or a bad statement, still raises.
+    """
+    if name in cols:
+        return False
+    try:
+        conn.execute(text(ddl))
+    except OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+        return False
+    if backfill:
+        conn.execute(text(backfill))
+    return True
+
+
 def ensure_schema_columns():
     insp = inspect(db.engine)
     tables = set(insp.get_table_names())
@@ -223,17 +354,13 @@ def ensure_schema_columns():
     if "otp_message" in tables:
         cols = {c["name"] for c in insp.get_columns("otp_message")}
         with db.engine.begin() as conn:
-            if "message_pub" not in cols:
-                conn.execute(
-                    text(
-                        "ALTER TABLE otp_message ADD COLUMN message_pub VARCHAR(16) DEFAULT 'IVAC'"
-                    )
-                )
-                conn.execute(
-                    text(
-                        "UPDATE otp_message SET message_pub = 'IVAC' WHERE message_pub IS NULL"
-                    )
-                )
+            _add_missing_column(
+                conn,
+                cols,
+                "message_pub",
+                "ALTER TABLE otp_message ADD COLUMN message_pub VARCHAR(16) DEFAULT 'IVAC'",
+                "UPDATE otp_message SET message_pub = 'IVAC' WHERE message_pub IS NULL",
+            )
 
             # The store keeps one row per phone now: a new OTP overwrites
             # the existing row. Collapse any history first so the unique
@@ -250,34 +377,43 @@ def ensure_schema_columns():
                     "ON otp_message (phone)"
                 )
             )
-            if "updated_at" not in cols:
-                conn.execute(
-                    text("ALTER TABLE otp_message ADD COLUMN updated_at DATETIME")
-                )
-                conn.execute(
-                    text(
-                        "UPDATE otp_message SET updated_at = created_at "
-                        "WHERE updated_at IS NULL"
-                    )
-                )
-            if "revision" not in cols:
-                conn.execute(
-                    text("ALTER TABLE otp_message ADD COLUMN revision BIGINT")
-                )
-                conn.execute(
-                    text("UPDATE otp_message SET revision = id WHERE revision IS NULL")
-                )
-            if "used" not in cols:
-                conn.execute(
-                    text(
-                        "ALTER TABLE otp_message "
-                        "ADD COLUMN used BOOLEAN NOT NULL DEFAULT FALSE"
-                    )
-                )
-            if "used_at" not in cols:
-                conn.execute(
-                    text("ALTER TABLE otp_message ADD COLUMN used_at DATETIME")
-                )
+            _add_missing_column(
+                conn,
+                cols,
+                "updated_at",
+                "ALTER TABLE otp_message ADD COLUMN updated_at DATETIME",
+                "UPDATE otp_message SET updated_at = created_at WHERE updated_at IS NULL",
+            )
+            _add_missing_column(
+                conn,
+                cols,
+                "revision",
+                "ALTER TABLE otp_message ADD COLUMN revision BIGINT",
+                "UPDATE otp_message SET revision = id WHERE revision IS NULL",
+            )
+            _add_missing_column(
+                conn,
+                cols,
+                "used",
+                "ALTER TABLE otp_message ADD COLUMN used BOOLEAN NOT NULL DEFAULT FALSE",
+            )
+            _add_missing_column(
+                conn,
+                cols,
+                "used_at",
+                "ALTER TABLE otp_message ADD COLUMN used_at DATETIME",
+            )
+            _add_missing_column(
+                conn,
+                cols,
+                "receiver",
+                "ALTER TABLE otp_message ADD COLUMN receiver VARCHAR(20)",
+                # Every existing row arrived on the line it is keyed by, which is
+                # the only receiver value the rows carry until a newer forwarder
+                # build states it explicitly.
+                "UPDATE otp_message SET receiver = phone "
+                "WHERE receiver IS NULL OR receiver = ''",
+            )
 
     # The counter must never lag behind the rows it counts, and every
     # worker boots concurrently, so both statements are idempotent.
@@ -489,6 +625,7 @@ def _poll_otps_from_db(stop_event, interval=0.5):
                         {
                             "otp": digits,
                             "phone": row.phone,
+                            "receiver": getattr(row, "receiver", None) or row.phone,
                             "last_updated": _format_bdt(row.updated_at),
                         }
                     )
@@ -810,7 +947,8 @@ CLI_CONSOLE_HTML = """<!DOCTYPE html>
     <div class="term-body" id="screen">Ready. Type a command below or click an action button above.
 Available commands:
   • pings               : View SIM relay heartbeat ping messages
-  • otp &lt;phone&gt;         : Retrieve active OTP (any country; needs no publisher)
+  • otp &lt;phone&gt; [--peek] : Retrieve active OTP (any country; needs no publisher)
+                            A plain read consumes it; --peek leaves it for the next reader
   • messages            : List recent OTP messages
   • health              : Show server diagnostics & fanout path
   • clear               : Clear output screen
@@ -834,7 +972,8 @@ Available commands:
       <div class="modal-hint" id="otpHint"></div>
       <div class="modal-actions">
         <button onclick="closeOtpPicker()">Cancel</button>
-        <button onclick="confirmOtp()">Get OTP</button>
+        <button onclick="confirmOtp(true)">Peek Only</button>
+        <button onclick="confirmOtp()">Get OTP (consumes)</button>
       </div>
     </div>
   </div>
@@ -939,7 +1078,7 @@ Available commands:
         ' — a leading 0 is optional, and the number is matched whether the relay stored it with or without the country code.';
     }
 
-    function confirmOtp() {
+    function confirmOtp(peek) {
       const c = otpCountryEntry();
       const typed = (document.getElementById('otpNumber').value || '').trim();
       if (!typed) return;
@@ -953,7 +1092,7 @@ Available commands:
       digits = digits.replace(/^0+/, '');
       if (!digits) return;
       closeOtpPicker();
-      runCommand('otp +' + c.code + digits);
+      runCommand('otp +' + c.code + digits + (peek ? ' --peek' : ''));
     }
 
     async function runCommand(raw) {
@@ -1005,25 +1144,36 @@ Available commands:
         // Number only: the freshest row is returned whatever its publisher, so
         // the console never asks for message_pub. An optional second token is
         // still accepted and ignored, so old muscle memory keeps working.
-        const phone = parts[1] || "";
+        // `--peek` reads the code without consuming it, so an operator can look
+        // without spending the OTP a waiting bot is about to use.
+        let phone = parts[1] || "";
+        let peek = false;
+        if (phone === "--peek" || phone === "peek") {
+          phone = parts[2] || "";
+          peek = true;
+        } else if (parts[2] === "--peek" || parts[2] === "peek") {
+          peek = true;
+        }
         if (!phone) {
-          log("Usage: otp <phone_number>   (or click 🔑 Retrieve OTP for a country picker)", "#f59e0b");
+          log("Usage: otp <phone_number> [--peek]   (or click 🔑 Retrieve OTP for a country picker)", "#f59e0b");
           return;
         }
         try {
-          const qs = "";
+          const qs = peek ? "?peek=1" : "";
           const res = await fetch("/api/messages/" + encodeURIComponent(phone) + qs);
           const data = await res.json();
           if (!data || !data.message) {
             log("No active OTP found for phone: " + phone, "#f59e0b");
           } else {
             let out = "─".repeat(50) + "\\n";
-            out += "Phone:        " + phone + "\\n";
+            out += "Requested:    " + phone + "\\n";
+            out += "Receiver:     " + (data.receiver || phone) + "\\n";
             out += "OTP Code:     " + data.message + "\\n";
             out += "Publisher:    " + (data.message_pub || "IVAC") + "\\n";
             out += "Last Updated: " + (data.last_updated || "N/A") + " BDT\\n";
             out += "Revision:     " + (data.revision || 0) + "\\n";
             out += "Used:         " + (data.used ? "true (already consumed)" : "false (latest/fresh)") + "\\n";
+            out += "Read:         " + (peek ? "peek — the code was left unconsumed" : "consumed by this request") + "\\n";
             out += "─".repeat(50);
             log(out, "#a3e635");
           }
@@ -1041,17 +1191,21 @@ Available commands:
             log("No recent messages in retention window.", "#f59e0b");
             return;
           }
-          let out = "═".repeat(78) + "\\n";
-          out += "PHONE        | PUB  | USED  | REVISION | LAST UPDATED (BDT)\\n";
-          out += "─".repeat(78) + "\\n";
+          let out = "═".repeat(84) + "\\n";
+          out += "RECEIVER     | PUB  | USED  | REVISION | LAST UPDATED (BDT)\\n";
+          out += "─".repeat(84) + "\\n";
           msgs.forEach(m => {
-            out += (m.phone || "").padEnd(12) + " | " +
+            // The line the SMS landed on, with the polled key beside it when the
+            // two differ (a country-code variant, or a fan-out line).
+            const line = m.receiver || m.phone || "";
+            const label = line + (m.phone && m.phone !== line ? " (" + m.phone + ")" : "");
+            out += label.padEnd(12) + " | " +
                    (m.message_pub || "").padEnd(4) + " | " +
                    (m.used ? "YES  " : "NO   ") + " | " +
                    String(m.revision || 0).padEnd(8) + " | " +
                    ((m.last_updated || "").substring(0, 19).replace("T", " ")) + "\\n";
           });
-          out += "═".repeat(78);
+          out += "═".repeat(84);
           log(out, "#e2e8f0");
         } catch (err) {
           log("Error fetching messages: " + err.message, "#ff6b7a");
@@ -1131,6 +1285,13 @@ Terminal CLI:
                 "cli": "Run `python cli.py` in terminal for interactive controller",
             }
         )
+
+    # Only the console page reads live OTPs, so only this branch needs a gate.
+    # The plain-text and JSON branches just list endpoints and carry no data;
+    # gating them would break the `curl <base>/` smoke check for no gain.
+    auth_failure = _console_auth_failure()
+    if auth_failure is not None:
+        return auth_failure
 
     return render_template_string(CLI_CONSOLE_HTML)
 
@@ -1390,7 +1551,14 @@ def api_add_message():
     if not data:
         return jsonify({"error": "Invalid payload"}), 400
 
-    phone = normalize_bd_phone(data.get("phone"))
+    # `phone` is the canonical key, but the relay README documents the same value
+    # as `receiver_phone`, so an app that sends only that name is accepted rather
+    # than rejected with "Missing phone or message".
+    phone = normalize_bd_phone(
+        data.get("phone")
+        or data.get("receiver_phone")
+        or data.get("receiverPhone")
+    )
     message = data.get("message")
     if not phone or not message:
         return jsonify({"error": "Missing phone or message"}), 400
@@ -1421,6 +1589,17 @@ def api_add_message():
     if message_pub not in ("VFS", "IVAC"):
         message_pub = DEFAULT_MESSAGE_PUB
 
+    # The line that received the SMS. The Android forwarder sends it as `phone`
+    # and calls its own parameter `receiverPhone`; `receiver_phone` is that name
+    # as the README documents it, and `receiver` lets a caller be explicit.
+    # Whichever arrives, the row key stays `phone`, so one line still owns one
+    # row and nothing about the existing upsert changes.
+    receiver = normalize_bd_phone(
+        data.get("receiver")
+        or data.get("receiver_phone")
+        or data.get("receiverPhone")
+    ) or phone
+
     message = str(message)[:199]
     # One row per phone: an OTP for a known number overwrites the
     # previous one instead of appending a second row.
@@ -1430,9 +1609,10 @@ def api_add_message():
         text(
             """
             INSERT INTO otp_message
-                (phone, otp_message, message_pub, created_at, updated_at, revision, used, used_at)
-            VALUES (:phone, :message, :pub, :now, :now, :revision, :used, :used_at)
+                (phone, receiver, otp_message, message_pub, created_at, updated_at, revision, used, used_at)
+            VALUES (:phone, :receiver, :message, :pub, :now, :now, :revision, :used, :used_at)
             ON CONFLICT (phone) DO UPDATE SET
+                receiver = excluded.receiver,
                 otp_message = excluded.otp_message,
                 message_pub = excluded.message_pub,
                 updated_at = excluded.updated_at,
@@ -1443,6 +1623,7 @@ def api_add_message():
         ),
         {
             "phone": phone,
+            "receiver": receiver,
             "message": message,
             "pub": message_pub,
             "now": now,
@@ -1461,7 +1642,11 @@ def api_add_message():
         otp_broker.publish(
             {
                 "otp": otp_digits,
+                # `phone` is the subscription/dedupe key the WebSocket registry
+                # matches on; `receiver` names the same line for the client, and is
+                # spelled the same way on the HTTP payload so one field serves both.
                 "phone": phone,
+                "receiver": receiver,
                 "last_updated": _format_bdt(now),
             }
         )
@@ -1485,7 +1670,7 @@ def api_list_messages():
     the SMS (the forwarder keys a row by the SIM that got it, which can differ
     from the phone the bot was told to poll). Used to fan out the wait.
 
-    Returns {messages: [{phone, revision, last_updated, message_pub, used}]}. Optional
+    Returns {messages: [{phone, receiver, revision, last_updated, message_pub, used}]}. Optional
     ?message_pub=VFS|IVAC filters by publisher. Rows past the retention window
     are pruned first (same as the per-phone GET).
     """
@@ -1506,6 +1691,7 @@ def api_list_messages():
         "messages": [
             {
                 "phone": str(row.phone or ""),
+                "receiver": str(getattr(row, "receiver", None) or row.phone or ""),
                 "message_pub": str(row.message_pub or "").upper(),
                 "revision": int(row.revision or 0),
                 "last_updated": _format_bdt(row.updated_at),
@@ -1605,6 +1791,60 @@ def _find_otp_row(phone, dial=None, *, expiry_threshold=None):
     return next((m for m in matches if m.phone in exact_keys), matches[0] if matches else None)
 
 
+def _flag_present(*values):
+    """True when any supplied query value reads as an affirmative flag."""
+    for value in values:
+        if value is None:
+            continue
+        if str(value).strip().lower() in ("1", "true", "yes", "on", "y"):
+            return True
+    return False
+
+
+def _peek_requested():
+    """Report whether this read must leave the OTP row unconsumed.
+
+    Consuming is the default: the row is the inbox, so the request that receives
+    the code has taken it, and a later caller must not receive the same code as
+    fresh. A caller that is only looking — the bot's baseline snapshot before it
+    asks for a new code, its fan-out probes across candidate lines, an operator
+    who wants to see the code without spending it — asks for `?peek=1` instead.
+    """
+    if _flag_present(
+        request.args.get("peek"),
+        request.args.get("no_consume"),
+        request.args.get("noconsume"),
+    ):
+        return True
+    consume = request.args.get("consume")
+    return consume is not None and str(consume).strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def _mark_row_used(row):
+    """Flip a row's used flag without moving last_updated or revision.
+
+    Best effort by design: on the GET path the caller already holds the code, so a
+    failed bookkeeping write must not turn a delivered OTP into an error response.
+    """
+    try:
+        row.used = True
+        if row.used_at is None:
+            row.used_at = datetime.utcnow()
+        db.session.commit()
+        return True
+    except SQLAlchemyError:
+        db.session.rollback()
+        logging.getLogger(__name__).exception(
+            "Failed to mark the OTP row for %s as used", getattr(row, "phone", "?")
+        )
+        return False
+
+
 @app.route("/api/messages/<phone>", methods=["GET"], strict_slashes=False)
 def api_get_messages(phone):
     expiry_threshold = _prune_expired_otps()
@@ -1644,17 +1884,30 @@ def api_get_messages(phone):
     if not digits:
         return jsonify({}), 200
 
-    return jsonify(
-        {
-            "message": digits,
-            "last_updated": _format_bdt(row.updated_at),
-            "message_pub": stored_pub,
-            # Monotonic arrival counter. Callers should pass this back as
-            # ?revision= on their next poll to avoid re-reading a used OTP.
-            "revision": int(row.revision or 0),
-            "used": bool(getattr(row, "used", False)),
-        }
-    ), 200
+    payload = {
+        "message": digits,
+        # The line the SMS actually landed on. It can differ from the number this
+        # request asked for: lookups match country-code variants, and the fan-out
+        # discovery path hands back lines the caller never polled. Without it a
+        # client can only name the number it guessed, not the one that received
+        # the code.
+        "receiver": str(getattr(row, "receiver", None) or row.phone or ""),
+        "last_updated": _format_bdt(row.updated_at),
+        "message_pub": stored_pub,
+        # Monotonic arrival counter. Callers should pass this back as
+        # ?revision= on their next poll to avoid re-reading a used OTP.
+        "revision": int(row.revision or 0),
+        # Read before consuming, so the request that receives the code is told it
+        # was fresh and every later request is told it was already taken.
+        "used": bool(getattr(row, "used", False)),
+    }
+
+    # Serving the code consumes it unless the caller asked to peek. A caller that
+    # wants to read without spending the code must say `?peek=1`.
+    if not _peek_requested():
+        _mark_row_used(row)
+
+    return jsonify(payload), 200
 
 
 @app.route("/api/messages/<phone>/used", methods=["POST"], strict_slashes=False)
@@ -1722,16 +1975,13 @@ def api_mark_message_used(phone):
                 }
             ), 200
 
-    row.used = True
-    if row.used_at is None:
-        row.used_at = datetime.utcnow()
-    db.session.commit()
+    marked = _mark_row_used(row)
 
     return jsonify(
         {
             "success": True,
-            "updated": True,
-            "used": True,
+            "updated": marked,
+            "used": bool(getattr(row, "used", False)),
             "phone": str(row.phone or ""),
             "revision": int(row.revision or 0),
             "last_updated": _format_bdt(row.updated_at),

@@ -54,11 +54,17 @@ Each OTP arrives as a separate WebSocket message:
 {
   "otp": "129000",
   "phone": "01612345678",
+  "receiver": "01612345678",
   "last_updated": "2026-09-23T15:48:23.095+06:00"
 }
 ```
 
-Use `phone` to identify which number received the OTP.
+Use `phone` to identify which number received the OTP, exactly as before: it is
+the subscription key, and a line's row is reused, so its value never changes.
+`receiver` names the line the SMS actually landed on. The two match in the
+common case and differ only when a forwarder posted the number in another form —
+for example `+8801712345678` while the SIM is stored as `01712345678` — so a
+client that must print "which SIM" should prefer `receiver`.
 
 ## Important
 
@@ -66,6 +72,8 @@ Use `phone` to identify which number received the OTP.
 - A connection receives OTPs only for its current phone list.
 - Multiple users and connections can run together.
 - Recover missed OTPs with `GET /api/messages/<phone>`.
+- That GET **consumes** the code it returns unless you pass `?peek=1`; see
+  "How an OTP reaches a client" for the full read contract.
 - Multi-worker servers must share the same `DATABASE_URL` (that is how one worker
   sees an OTP ingested by another). `REDIS_URL` is optional and only faster.
 
@@ -155,12 +163,38 @@ delivery faster:
 trades a service to operate for latency nobody can feel.
 
 `OTPMessage` is the retention store (purged after `OTP_RETENTION_MINUTES` on each
-`GET /api/messages/<phone>`), holding one row per phone. That endpoint
-returns the latest code for a number as a single object:
-`{"message": "123456", "last_updated": "…+06:00"}` (`{}` when the number
-has no OTP in the retention window). `OTP_POLL_INTERVAL` (default `0.5`s)
-controls how often a worker checks; a worker with no connected clients skips
-the query entirely.
+`GET /api/messages/<phone>`), holding one row per phone. That endpoint returns the
+latest code for a number as a single object:
+
+```json
+{
+  "message": "123456",
+  "receiver": "01612345678",
+  "message_pub": "VFS",
+  "last_updated": "2026-09-23T15:48:23.095+06:00",
+  "revision": 41,
+  "used": false
+}
+```
+
+`receiver` is the line the SMS arrived on, as described in section 4. `{}`
+comes back when the number has no OTP in the retention window, when the caller's
+`?revision=` cursor is already current, or when `?pub=` does not match the
+stored publisher.
+
+**Serving the code consumes it.** The row is an inbox, so the request that
+receives the code has taken it: the first read reports `used: false`, and every
+later read of that same row reports `used: true`. A read that answers `{}`
+never consumes, and neither does a caller that asks to peek — `?peek=1`
+(aliases `?no_consume=1`, `?consume=0`). So use a plain read to accept a code and
+`?peek=1` to look at one: a polling loop that only wants to know whether an OTP
+has arrived must peek, otherwise it spends the code the accepting read was about
+to take. `POST /api/messages/<phone>/used` marks a row used explicitly and stays
+idempotent, so a client that already consumed through a read can still report the
+acceptance.
+
+`OTP_POLL_INTERVAL` (default `0.5`s) controls how often a worker checks; a worker
+with no connected clients skips the query entirely.
 
 ## Deployment (gunicorn + pm2)
 
@@ -350,8 +384,11 @@ python cli.py
 # View SIM relay pings formatted as text table
 python cli.py pings
 
-# Retrieve latest active OTP for a phone number
+# Retrieve latest active OTP for a phone number (this read consumes it)
 python cli.py otp 01712345678
+
+# Look at the code without consuming it
+python cli.py otp 01712345678 --peek
 
 # Watch live stream of incoming OTPs and pings
 python cli.py watch
@@ -368,10 +405,37 @@ python cli.py send-ping 01712345678 --slot 0
 
 `cli.py` works both over HTTP (`--url http://<host>:<port>`) and with a direct local SQLite fallback (`device_auth.db`) if the HTTP server is offline.
 
+A plain `otp` lookup consumes the code, exactly like a browser read, because the
+read that receives a code has taken it. The `watch` monitor peeks, so leaving it
+open cannot steal an OTP from a bot that is waiting for it.
+
 ### 2. Base URL Console (`GET /`)
 - **Browser**: Opening `http://localhost:5000/` provides a dark-mode CLI terminal screen with quick-action buttons and a command prompt (`sms-cli>`) for `pings`, `otp <phone>`, `messages`, and `health`.
 - **Curl / Plain Text**: Returns plain text endpoints and usage instructions.
 - **JSON**: When `Accept: application/json` is sent, returns an endpoints directory.
+
+The browser console reads live OTPs, so it is protected by a single hardcoded
+pair. Both values must be set or the page answers `503` and stays closed:
+
+```bash
+SMS_CONSOLE_USERNAME=admin
+SMS_CONSOLE_PASSWORD=<a long random password>
+```
+
+Set them in the environment (the pm2 `env` block in `ecosystem.config.js`), or in
+a `.env` file next to `app.py` — `app.py` reads that file and only fills in
+variables the process does not already define, so a real environment variable
+always wins. `.env` is gitignored, so it has to be created on each host. The
+browser then prompts for the pair (HTTP Basic); `curl -u admin:<password> ...`
+works the same way.
+
+Only the console page is gated. The plain-text and JSON branches carry no OTP
+data and stay reachable, so an existing `curl http://host:5000/` smoke check
+keeps working without credentials.
+
+The `otp <phone>` command consumes the code it shows. Add `--peek` to read it
+without spending it, or use the **Peek Only** button in the pinned OTP picker
+(**Get OTP** consumes).
 
 ### 3. Direct OTP Lookup (`GET /<phone>`)
 Retrieve the latest OTP for a phone directly from the base URL:
@@ -381,5 +445,11 @@ curl http://localhost:5000/01712345678
 
 # Returns JSON metadata
 curl -H "Accept: application/json" http://localhost:5000/01712345678
+
+# Look without consuming the code
+curl -H "Accept: application/json" "http://localhost:5000/01712345678?peek=1"
 ```
+
+Like the JSON endpoint it wraps, this route consumes the code unless you pass
+`?peek=1`.
 
