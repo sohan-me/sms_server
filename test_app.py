@@ -1329,6 +1329,108 @@ class ConsoleAuthTests(unittest.TestCase):
             self.assertEqual(client.get("/", headers={"Accept": "application/json"}).status_code, 200)
 
 
+class ConsolePingsApiTests(unittest.TestCase):
+    """GET /api/console/pings: the relay table over HTTP, behind the console pair."""
+
+    def setUp(self):
+        app.config["TESTING"] = True
+        with app.app_context():
+            db.drop_all()
+            db.create_all()
+
+    def tearDown(self):
+        with app.app_context():
+            db.session.remove()
+            db.drop_all()
+
+    def _seed(self):
+        with app.app_context():
+            db.session.query(DevicePing).delete()
+            db.session.commit()
+        client = app.test_client()
+        client.post(
+            "/api/ping",
+            json={
+                "phone": "01952730889",
+                "slot": 1,
+                "interval_minutes": 15,
+                "status": "online",
+                "message": "PING | phone=01952730889 | SIM 2 | every=15m | status=online",
+            },
+        )
+        client.post(
+            "/api/ping",
+            json={
+                "phone": "01989575570",
+                "slot": 0,
+                "interval_minutes": 15,
+                "status": "online",
+                "message": "PING | phone=01989575570 | SIM 1 | every=15m | status=online",
+            },
+        )
+
+    def test_credentials_are_required(self):
+        with mock.patch.dict(os.environ, console_environment()):
+            client = app.test_client()
+            self.assertEqual(client.get("/api/console/pings").status_code, 401)
+            self.assertEqual(
+                client.get(
+                    "/api/console/pings", headers=console_credentials(password="nope")
+                ).status_code,
+                401,
+            )
+            self.assertEqual(
+                client.get("/api/console/pings?format=json").status_code, 401
+            )
+
+    def test_unset_credentials_close_the_endpoint(self):
+        unconfigured = {"SMS_CONSOLE_USERNAME": "", "SMS_CONSOLE_PASSWORD": ""}
+        with mock.patch.dict(os.environ, unconfigured):
+            response = app.test_client().get("/api/console/pings")
+
+        self.assertEqual(response.status_code, 503)
+
+    def test_text_table_matches_the_console_layout(self):
+        self._seed()
+        with mock.patch.dict(os.environ, console_environment()):
+            response = app.test_client().get(
+                "/api/console/pings", headers=console_credentials()
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("text/plain", response.headers.get("Content-Type", ""))
+        body = response.get_data(as_text=True)
+        self.assertIn("PHONE", body)
+        self.assertIn("LAST PING (BDT)", body)
+        self.assertIn("01952730889", body)
+        self.assertIn("SIM 2", body)
+        self.assertIn("15m", body)
+        # Dhaka wall clock, not the UTC the column stores.
+        self.assertRegex(body, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+        self.assertIn("PING | phone=01952730889", body)
+        self.assertIn("Total: 2 relay(s)", body)
+
+    def test_json_format_returns_structured_rows(self):
+        self._seed()
+        with mock.patch.dict(os.environ, console_environment()):
+            response = app.test_client().get(
+                "/api/console/pings?format=json", headers=console_credentials()
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["total"], 2)
+        self.assertEqual(payload["timezone"], "Asia/Dhaka")
+        self.assertTrue(payload["generated_at"].endswith("+06:00"))
+        phones = [p["phone"] for p in payload["pings"]]
+        self.assertEqual(sorted(phones), ["01952730889", "01989575570"])
+        by_phone = {p["phone"]: p for p in payload["pings"]}
+        self.assertEqual(by_phone["01952730889"]["slot_label"], "SIM 2")
+        self.assertEqual(by_phone["01989575570"]["slot_label"], "SIM 1")
+        self.assertTrue(by_phone["01952730889"]["updated_at"].endswith("+06:00"))
+        self.assertIn("message", by_phone["01952730889"])
+
+
 def tearDownModule():
     try:
         os.unlink(_db_file.name)

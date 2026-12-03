@@ -1259,6 +1259,7 @@ Base URL: {base}
 Endpoints:
   GET  /api/ping             - List all device pings (JSON)
   GET  /api/ping/<phone>     - Get ping for phone (JSON)
+  GET  /api/console/pings    - Relay heartbeat table (Basic auth; ?format=json)
   GET  /api/messages         - List recent OTP messages (JSON)
   GET  /api/messages/<phone> - Retrieve latest OTP for phone (JSON)
   GET  /<phone>              - Direct OTP lookup for phone (Text / JSON)
@@ -1279,6 +1280,7 @@ Terminal CLI:
                     "messages_by_phone": "/api/messages/<phone>",
                     "pings": "/api/ping",
                     "ping_by_phone": "/api/ping/<phone>",
+                    "console_pings": "/api/console/pings",
                     "direct_otp": "/<phone>",
                     "health": "/api/health",
                 },
@@ -1539,6 +1541,77 @@ def api_get_ping(phone):
     if not row:
         return jsonify({"error": "Ping record not found"}), 404
     return jsonify({"ping": row.to_dict()}), 200
+
+
+# ── Authenticated relay feed ───────────────────────────────────
+
+
+PING_TABLE_RULE = "─" * 88
+PING_TABLE_END = "═" * 88
+
+
+def _ping_feed_rows():
+    """Every relay heartbeat, newest first, with a ready-made SIM label."""
+    out = []
+    for row in DevicePing.query.order_by(DevicePing.updated_at.desc()).all():
+        data = row.to_dict()
+        slot = data.get("slot")
+        data["slot_label"] = f"SIM {int(slot) + 1}" if slot is not None else "SIM ?"
+        out.append(data)
+    return out
+
+
+def _pings_as_text(rows):
+    """The same table the console and `sms-cli pings` print."""
+    lines = [
+        PING_TABLE_RULE,
+        f"{'PHONE':<13} | {'SIM SLOT':<8} | {'STATUS':<7} | {'INTERVAL':<8} | "
+        f"{'LAST PING (BDT)':<19} | MESSAGE",
+        PING_TABLE_RULE,
+    ]
+    for row in rows:
+        stamp = str(row.get("updated_at") or "")[:19].replace("T", " ")
+        interval = f"{row.get('interval_minutes') or 15}m"
+        lines.append(
+            f"{str(row.get('phone') or ''):<13} | "
+            f"{str(row.get('slot_label') or 'SIM ?'):<8} | "
+            f"{str(row.get('status') or 'online'):<7} | "
+            f"{interval:<8} | {stamp:<19} | {row.get('message') or ''}"
+        )
+    lines.append(PING_TABLE_END)
+    lines.append(f"Total: {len(rows)} relay(s)")
+    return "\n".join(lines) + "\n"
+
+
+@app.route("/api/console/pings", methods=["GET"], strict_slashes=False)
+def api_console_pings():
+    """Relay heartbeats for scripts, behind the console's Basic-auth pair.
+
+    The console page renders this table in a browser; scripts want the same
+    data without scraping HTML, so this endpoint answers with the table
+    (default) or, with ?format=json, the structured rows. Credentials are the
+    single hardcoded pair the console already uses:
+    SMS_CONSOLE_USERNAME / SMS_CONSOLE_PASSWORD from the environment or .env.
+    Unset credentials close the endpoint (503) instead of exposing relay data.
+    """
+    auth_failure = _console_auth_failure()
+    if auth_failure is not None:
+        return auth_failure
+
+    rows = _ping_feed_rows()
+    if (request.args.get("format") or "").strip().lower() == "json":
+        return (
+            jsonify(
+                {
+                    "total": len(rows),
+                    "timezone": "Asia/Dhaka",
+                    "generated_at": _format_bdt(),
+                    "pings": rows,
+                }
+            ),
+            200,
+        )
+    return Response(_pings_as_text(rows), mimetype="text/plain")
 
 
 # ── SMS OTP HTTP ───────────────────────────────────────────────
